@@ -4,7 +4,7 @@
 /// commit/merge/delete, and deterministic binary Directory snapshots.
 Package {
     name: "tantivy"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

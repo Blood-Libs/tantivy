@@ -333,11 +333,84 @@ pub fn FuzzyConfig.new(distance: u8) -> FuzzyConfig {
     FuzzyConfig { distance, transposition_cost_one: true, prefix: false }
 }
 
-/// Tests whether `candidate` matches `query_term` under `cfg`, with fast length pruning.
+priv fn edit_distance_ascii_stack(
+    a: [u8],
+    b: [u8],
+    transpose_cost_one: bool,
+    prefix_mode: bool,
+) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    if m == 0u64 {
+        return if prefix_mode { 0u64 } else { n }
+    }
+    if n == 0u64 {
+        return m
+    }
+    let width: u64 = n + 1u64
+    let prev2: [u64; 64] = [0u64; 64]
+    let prev1: [u64; 64] = [0u64; 64]
+    let curr: [u64; 64] = [0u64; 64]
+    for j in 0u64..width {
+        prev1[j] = j
+    }
+    for i in 1u64..=m {
+        curr[0u64] = i
+        for j in 1u64..=n {
+            let cost: u64 = if a[i - 1u64] == b[j - 1u64] { 0u64 } else { 1u64 }
+            let del_c: u64 = prev1[j] + 1u64
+            let ins_c: u64 = curr[j - 1u64] + 1u64
+            let sub_c: u64 = prev1[j - 1u64] + cost
+            let best: u64 = min3_u64(del_c, ins_c, sub_c)
+            if transpose_cost_one && i > 1u64 && j > 1u64 {
+                if a[i - 1u64] == b[j - 2u64] && a[i - 2u64] == b[j - 1u64] {
+                    let tr_c: u64 = prev2[j - 2u64] + 1u64
+                    if tr_c < best {
+                        best = tr_c
+                    }
+                }
+            }
+            curr[j] = best
+        }
+        for j in 0u64..width {
+            prev2[j] = prev1[j]
+            prev1[j] = curr[j]
+        }
+    }
+    if prefix_mode {
+        let best: u64 = prev1[0u64]
+        for j in 1u64..width {
+            if prev1[j] < best {
+                best = prev1[j]
+            }
+        }
+        best
+    } else {
+        prev1[n]
+    }
+}
+
+/// Tests whether `candidate` matches `query_term` under `cfg`, with fast ASCII length pruning
+/// and zero-allocation stack DP for ASCII terms.
 pub fn fuzzy_term_matches(query_term: str, candidate: str, cfg: FuzzyConfig) -> bool {
     let limit: u64 = cfg.distance.to_u64()
     if limit == 0u64 {
         return if cfg.prefix { candidate.starts_with(query_term) } else { candidate == query_term }
+    }
+    if std.text.is_ascii(query_term) && std.text.is_ascii(candidate) {
+        let qa: [u8] = query_term
+        let cb: [u8] = candidate
+        if !cfg.prefix {
+            let diff: u64 = if qa.len() >= cb.len() { qa.len() - cb.len() } else { cb.len() - qa.len() }
+            if diff > limit {
+                return false
+            }
+        } else if qa.len() > cb.len() + limit {
+            return false
+        }
+        if cb.len() < 64u64 {
+            return edit_distance_ascii_stack(qa, cb, cfg.transposition_cost_one, cfg.prefix) <= limit
+        }
     }
     let qa = decode_codepoints(query_term)
     let cb = decode_codepoints(candidate)

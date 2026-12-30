@@ -14,18 +14,10 @@ pub fn bm25_idf(doc_freq: u64, doc_count: u64) -> f64 {
     (1.0 + x).ln()
 }
 
+@inline
 priv fn cached_tf_component(fieldnorm: u32, average_fieldnorm: f64) -> f64 {
     let avg: f64 = if average_fieldnorm <= 0.0 { 1.0 } else { average_fieldnorm }
     BM25_K1 * (1.0 - BM25_B + BM25_B * fieldnorm.to_f64() / avg)
-}
-
-priv fn compute_tf_cache(average_fieldnorm: f64) -> Vec<f64> {
-    let cache: Vec<f64> = Vec.with_capacity(256u64)
-    for i in 0u64..256u64 {
-        let fnm: u32 = id_to_fieldnorm(i.to_u8())
-        cache.push(cached_tf_component(fnm, average_fieldnorm))
-    }
-    cache
 }
 
 /// Tree-structured score explanation modeled after Tantivy/Lucene `Explanation`.
@@ -46,12 +38,12 @@ pub fn Explanation.add_detail(mut exp: Explanation, move detail: Explanation) {
     exp.details.push(move detail)
 }
 
-/// Precomputed BM25 scoring weight with a 256-entry fieldnorm normalization cache.
+/// Precomputed BM25 scoring weight (zero-allocation stack value).
+@derive(Copy)
 pub struct Bm25Weight {
     pub idf: f64
     pub weight: f64
     pub average_fieldnorm: f64
-    priv cache: Vec<f64>
 }
 
 /// Builds a [[Bm25Weight]] for a single term given `(term_doc_freq, total_num_docs, avg_fieldnorm)`.
@@ -72,7 +64,6 @@ pub fn Bm25Weight.from_idf(idf: f64, average_fieldnorm: f64) -> Bm25Weight {
         idf,
         weight,
         average_fieldnorm: avg,
-        cache: compute_tf_cache(avg),
     }
 }
 
@@ -82,19 +73,20 @@ pub fn Bm25Weight.boost_by(w: Bm25Weight, boost: f64) -> Bm25Weight {
         idf: w.idf,
         weight: w.weight * boost,
         average_fieldnorm: w.average_fieldnorm,
-        cache: w.cache.clone(),
     }
 }
 
 /// Computes the TF saturation factor `tf / (tf + k1 * (1 - b + b * dl / avgdl))`.
+@inline
 pub fn Bm25Weight.tf_factor(w: Bm25Weight, fieldnorm_id: u8, term_freq: u32) -> f64 {
     let tf: f64 = term_freq.to_f64()
-    let norm: f64 = w.cache[fieldnorm_id.to_u64()]
+    let norm: f64 = cached_tf_component(id_to_fieldnorm(fieldnorm_id), w.average_fieldnorm)
     let denom: f64 = tf + norm
     if denom == 0.0 { 0.0 } else { tf / denom }
 }
 
 /// Computes the BM25 score of a document given its quantized `fieldnorm_id` and `term_freq`.
+@inline
 pub fn Bm25Weight.score(w: Bm25Weight, fieldnorm_id: u8, term_freq: u32) -> f64 {
     w.weight * w.tf_factor(fieldnorm_id, term_freq)
 }

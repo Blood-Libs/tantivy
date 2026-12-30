@@ -164,23 +164,31 @@ priv fn eval_term_segment(s: Searcher, seg_idx: u64, term: Term) -> Vec<SegmentH
     let .Some(ipos) = sr.inverted_index_pos(term.field) else {
         return []
     }
-    let postings = sr.inverted_indices[ipos].postings_for_term(term.key)?
-    if postings.is_empty() {
+    let fidx = sr.inverted_indices[ipos]
+    let .Some(entry) = fidx.find_term(term.key) else {
         return []
     }
-    let df = s.doc_freq(term)
-    let total_docs = s.total_num_docs()
-    let avg_fnm = s.average_fieldnorm(term.field)
-    let weight = Bm25Weight.for_one_term(df, total_docs, avg_fnm)
-    let out: Vec<SegmentHit> = Vec.with_capacity(postings.len())
-    for p in postings {
-        if !sr.is_deleted(p.doc_id) {
-            let fnm_id = sr.fieldnorm_id(term.field, p.doc_id)
-            let sc = weight.score(fnm_id, p.term_freq)
-            out.push(SegmentHit { doc_id: p.doc_id, score: sc })
-        }
+    if entry.doc_freq == 0u32 {
+        return []
     }
-    out
+    let df: u64 = if s.segments.len() == 1u64 {
+        entry.doc_freq.to_u64()
+    } else {
+        s.doc_freq(term)
+    }
+    let total_docs = s.total_num_docs()
+    let avg_fnm: f64 = if s.segments.len() == 1u64 {
+        if total_docs == 0u64 || fidx.total_num_tokens == 0u64 {
+            1.0
+        } else {
+            fidx.total_num_tokens.to_f64() / total_docs.to_f64()
+        }
+    } else {
+        s.average_fieldnorm(term.field)
+    }
+    let weight = Bm25Weight.for_one_term(df, total_docs, avg_fnm)
+    let fnm_col = segment_fieldnorm_col_pos(sr, term.field)
+    score_postings_bm25(fidx, entry, sr, fnm_col, weight)?
 }
 
 /// Evaluates `PhraseQuery` (exact or with `slop`) on segment `seg_idx` with BM25 over `phrase_count`.
@@ -208,23 +216,40 @@ priv fn eval_phrase_segment(
 
     // Load postings for every phrase term and sum global IDFs (Tantivy Bm25Weight::for_terms).
     let total_docs = s.total_num_docs()
+    let single_seg: bool = s.segments.len() == 1u64
+    let fidx = sr.inverted_indices[ipos]
     let idf_sum: f64 = 0.0
     let term_postings: Vec<Vec<Posting>> = Vec.with_capacity(terms.len())
     let term_offsets: Vec<u32> = Vec.with_capacity(terms.len())
     for pt in terms {
-        let t = Term.from_field_text(field, pt.term.clone())
-        let df = s.doc_freq(t)
-        idf_sum += bm25_idf(df, total_docs)
-        let ps = sr.inverted_indices[ipos].postings_for_term(pt.term)?
-        if ps.is_empty() {
+        let .Some(entry) = fidx.find_term(pt.term) else {
             return []
         }
+        if entry.doc_freq == 0u32 {
+            return []
+        }
+        let df: u64 = if single_seg {
+            entry.doc_freq.to_u64()
+        } else {
+            s.doc_freq(Term.from_field_text(field, pt.term.clone()))
+        }
+        idf_sum += bm25_idf(df, total_docs)
+        let ps = fidx.decode_postings(entry)?
         term_postings.push(move ps)
         term_offsets.push(pt.offset)
     }
 
-    let avg_fnm = s.average_fieldnorm(field)
+    let avg_fnm: f64 = if single_seg {
+        if total_docs == 0u64 || fidx.total_num_tokens == 0u64 {
+            1.0
+        } else {
+            fidx.total_num_tokens.to_f64() / total_docs.to_f64()
+        }
+    } else {
+        s.average_fieldnorm(field)
+    }
     let weight = Bm25Weight.from_idf(idf_sum, avg_fnm)
+    let fnm_col = segment_fieldnorm_col_pos(sr, field)
 
     // Intersect doc_ids across all posting lists using cursor pointers.
     let num_terms: u64 = term_postings.len()
@@ -267,7 +292,13 @@ priv fn eval_phrase_segment(
                     slop,
                 )
                 if pcount > 0u32 {
-                    let fnm_id = sr.fieldnorm_id(field, target)
+                    let fnm_id: u8 = match fnm_col {
+                        .Some(ci) => {
+                            let di: u64 = target.to_u64()
+                            if di < sr.fieldnorms[ci].norms.len() { sr.fieldnorms[ci].norms[di] } else { 0u8 }
+                        }
+                        .None => 1u8,
+                    }
                     let sc = weight.score(fnm_id, pcount)
                     out.push(SegmentHit { doc_id: target, score: sc })
                 }
@@ -354,9 +385,7 @@ priv fn eval_range_segment(
                 let matching = fidx.terms_in_range(lo_b, hi_b)
                 let bs = BitSet.with_max_value(max_doc)
                 for te in matching {
-                    for p in fidx.decode_postings(te)? {
-                        let _ = bs.insert(p.doc_id)
-                    }
+                    collect_doc_ids_into_bitset(fidx, te, mut bs)?
                 }
                 return bitset_to_const_hits(sr, bs, 1.0)
             }
@@ -412,9 +441,7 @@ priv fn eval_range_segment(
                 let matching = fidx.terms_in_range(lo_b, hi_b)
                 let bs = BitSet.with_max_value(max_doc)
                 for te in matching {
-                    for p in fidx.decode_postings(te)? {
-                        let _ = bs.insert(p.doc_id)
-                    }
+                    collect_doc_ids_into_bitset(fidx, te, mut bs)?
                 }
                 return bitset_to_const_hits(sr, bs, 1.0)
             }
@@ -470,9 +497,7 @@ priv fn eval_range_segment(
                 let matching = fidx.terms_in_range(lo_b, hi_b)
                 let bs = BitSet.with_max_value(max_doc)
                 for te in matching {
-                    for p in fidx.decode_postings(te)? {
-                        let _ = bs.insert(p.doc_id)
-                    }
+                    collect_doc_ids_into_bitset(fidx, te, mut bs)?
                 }
                 return bitset_to_const_hits(sr, bs, 1.0)
             }
@@ -486,9 +511,7 @@ priv fn eval_range_segment(
             let matching = fidx.terms_in_range(lower, upper)
             let bs = BitSet.with_max_value(max_doc)
             for te in matching {
-                for p in fidx.decode_postings(te)? {
-                    let _ = bs.insert(p.doc_id)
-                }
+                collect_doc_ids_into_bitset(fidx, te, mut bs)?
             }
             bitset_to_const_hits(sr, bs, 1.0)
         }
@@ -508,9 +531,7 @@ priv fn eval_prefix_segment(s: Searcher, seg_idx: u64, field: Field, prefix: str
     }
     let bs = BitSet.with_max_value(sr.max_doc())
     for te in matching {
-        for p in fidx.decode_postings(te)? {
-            let _ = bs.insert(p.doc_id)
-        }
+        collect_doc_ids_into_bitset(fidx, te, mut bs)?
     }
     bitset_to_const_hits(sr, bs, 1.0)
 }
@@ -537,9 +558,7 @@ priv fn eval_fuzzy_segment(
     let cfg = FuzzyConfig { distance, transposition_cost_one, prefix }
     for te in fidx.terms {
         if fuzzy_term_matches(term, te.term, cfg) {
-            for p in fidx.decode_postings(te)? {
-                let _ = bs.insert(p.doc_id)
-            }
+            collect_doc_ids_into_bitset(fidx, te, mut bs)?
         }
     }
     bitset_to_const_hits(sr, bs, 1.0)
@@ -591,9 +610,7 @@ priv fn eval_facet_segment(s: Searcher, seg_idx: u64, field: Field, facet: Facet
         for te in matching {
             let cand = Facet.from_encoded(te.term.clone())
             if facet.is_prefix_or_equal(cand) {
-                for p in fidx.decode_postings(te)? {
-                    let _ = bs.insert(p.doc_id)
-                }
+                collect_doc_ids_into_bitset(fidx, te, mut bs)?
             }
         }
         return bitset_to_const_hits(sr, bs, 1.0)
@@ -616,7 +633,7 @@ priv fn eval_boolean_segment(
 
     let must_lists: Vec<Vec<SegmentHit>> = []
     let should_lists: Vec<Vec<SegmentHit>> = []
-    let excluded = BitSet.with_max_value(max_doc)
+    let excluded_opt: Option<BitSet> = .None
     let has_must: bool = false
     let has_should: bool = false
 
@@ -637,8 +654,15 @@ priv fn eval_boolean_segment(
             }
             .MustNot => {
                 let hits = eval_query_segment(s, seg_idx, cl.query)?
-                for h in hits {
-                    let _ = excluded.insert(h.doc_id)
+                if !hits.is_empty() {
+                    let bs = match move excluded_opt {
+                        .Some(existing) => existing,
+                        .None => BitSet.with_max_value(max_doc),
+                    }
+                    for h in hits {
+                        let _ = bs.insert(h.doc_id)
+                    }
+                    excluded_opt = .Some(move bs)
                 }
             }
         }
@@ -650,17 +674,23 @@ priv fn eval_boolean_segment(
     }
 
     if has_must {
-        // Intersect all Must lists, summing scores.
-        let acc = must_lists[0u64].clone()
-        let i: u64 = 1u64
-        while i < must_lists.len() {
-            acc = intersect_hits_sum(acc.view_of(), must_lists[i].view_of())
-            if acc.is_empty() {
-                return []
+        // Intersect all Must lists in order, moving the first list without cloning.
+        let acc: Vec<SegmentHit> = []
+        let first_m: bool = true
+        for ml in move must_lists {
+            if first_m {
+                acc = move ml
+                first_m = false
+            } else {
+                acc = intersect_hits_sum(acc.view_of(), ml.view_of())
+                if acc.is_empty() {
+                    return []
+                }
             }
-            i += 1u64
         }
-        acc = filter_excluded_hits(move acc, excluded)
+        if move excluded_opt is .Some(excl) {
+            acc = filter_excluded_hits(move acc, excl)
+        }
         if acc.is_empty() || !has_should {
             return acc
         }
@@ -689,19 +719,33 @@ priv fn eval_boolean_segment(
     let req: u64 = if min_should == 0u64 { 1u64 } else { min_should }
     let scores: Vec<f64> = Vec.filled(max_doc.to_u64(), 0.0)
     let counts: Vec<u64> = Vec.filled(max_doc.to_u64(), 0u64)
-    for sl in should_lists {
-        for h in sl {
-            if !excluded.contains(h.doc_id) {
-                let idx: u64 = h.doc_id.to_u64()
-                scores[idx] += h.score
-                counts[idx] += 1u64
+    match excluded_opt {
+        .Some(excl) => {
+            for sl in should_lists {
+                for h in sl {
+                    if !excl.contains(h.doc_id) {
+                        let idx: u64 = h.doc_id.to_u64()
+                        scores[idx] += h.score
+                        counts[idx] += 1u64
+                    }
+                }
+            }
+        }
+        .None => {
+            for sl in should_lists {
+                for h in sl {
+                    let idx: u64 = h.doc_id.to_u64()
+                    scores[idx] += h.score
+                    counts[idx] += 1u64
+                }
             }
         }
     }
     let out: Vec<SegmentHit> = []
+    let has_del: bool = !sr.deleted_bitset.is_empty()
     for d in 0u32..max_doc {
         let idx: u64 = d.to_u64()
-        if counts[idx] >= req && !sr.is_deleted(d) {
+        if counts[idx] >= req && (!has_del || !sr.deleted_bitset.contains(d)) {
             out.push(SegmentHit { doc_id: d, score: scores[idx] })
         }
     }
@@ -758,6 +802,25 @@ pub fn Searcher.search_top_docs(s: Searcher, query: Query, collector: TopDocs) -
 
 /// Executes `query` across all segments and returns the total number of matching live documents (`Count`).
 pub fn Searcher.search_count(s: Searcher, query: Query) -> u64 fails { Error } {
+    match query {
+        .All => return s.num_docs(),
+        .Empty => return 0u64,
+        .Term { term } => {
+            let total: u64 = 0u64
+            let seg_i: u64 = 0u64
+            while seg_i < s.segments.len() {
+                let sr = s.segments[seg_i]
+                if sr.deleted_bitset.is_empty() {
+                    total += sr.doc_freq(term).to_u64()
+                } else {
+                    total += eval_term_segment(s, seg_i, term)?.len()
+                }
+                seg_i += 1u64
+            }
+            return total
+        }
+        _ => {}
+    }
     let total: u64 = 0u64
     let seg_i: u64 = 0u64
     while seg_i < s.segments.len() {

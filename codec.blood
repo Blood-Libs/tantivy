@@ -9,7 +9,12 @@ pub const FORMAT_MAGIC: u32 = 0x3159_5654u32
 pub const FORMAT_VERSION: u8 = 1u8
 
 /// Writes an unsigned LEB128 varint (`u64`) into `buf`.
+@inline
 pub fn write_var_u64(mut buf: std.bytes.Bytes, value: u64) {
+    if value < 0x80u64 {
+        buf.push_byte(value.to_u8())
+        return
+    }
     let v: u64 = value
     while v >= 0x80u64 {
         buf.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
@@ -19,7 +24,12 @@ pub fn write_var_u64(mut buf: std.bytes.Bytes, value: u64) {
 }
 
 /// Writes an unsigned LEB128 varint (`u32`) into `buf`.
+@inline
 pub fn write_var_u32(mut buf: std.bytes.Bytes, value: u32) {
+    if value < 0x80u32 {
+        buf.push_byte(value.to_u8())
+        return
+    }
     write_var_u64(mut buf, value.to_u64())
 }
 
@@ -131,10 +141,17 @@ pub fn read_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
 }
 
 /// Reads an unsigned LEB128 varint (`u64`) from `r`, rejecting overflow and truncation.
+@inline
 pub fn read_var_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
-    let result: u64 = 0u64
-    let shift: u64 = 0u64
-    loop (step: u64 = 0u64) {
+    let .Some(b0) = r.u8() else {
+        fail err_corrupt("unexpected EOF in varint")
+    }
+    if (b0 & 0x80u8) == 0u8 {
+        return b0.to_u64()
+    }
+    let result: u64 = (b0 & 0x7fu8).to_u64()
+    let shift: u64 = 7u64
+    loop (step: u64 = 1u64) {
         if step >= 10u64 {
             fail err_corrupt("varint u64 overflow")
         }
@@ -155,12 +172,64 @@ pub fn read_var_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
 }
 
 /// Reads an unsigned LEB128 varint constrained to `u32`.
+@inline
 pub fn read_var_u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
-    let v = read_var_u64(mut r)?
+    let .Some(b0) = r.u8() else {
+        fail err_corrupt("unexpected EOF in varint")
+    }
+    if (b0 & 0x80u8) == 0u8 {
+        return b0.to_u32()
+    }
+    let result: u64 = (b0 & 0x7fu8).to_u64()
+    let shift: u64 = 7u64
+    let v: u64 = loop (step: u64 = 1u64) {
+        if step >= 10u64 {
+            fail err_corrupt("varint u64 overflow")
+        }
+        let .Some(b) = r.u8() else {
+            fail err_corrupt("unexpected EOF in varint")
+        }
+        if step == 9u64 && b > 1u8 {
+            fail err_corrupt("varint u64 exceeds 64 bits")
+        }
+        let low: u64 = (b & 0x7fu8).to_u64()
+        result = result | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            break result
+        }
+        shift += 7u64
+        continue(step + 1u64)
+    }
     if v > std.u32.MAX.to_u64() {
         fail err_corrupt("varint exceeds u32 range")
     }
     v.to_u32()
+}
+
+/// Skips one LEB128 varint in `r` without assembling its value (validates truncation & length).
+@inline
+priv fn skip_var_u64(mut r: std.bytes.Reader) fails { Error } {
+    let .Some(b0) = r.u8() else {
+        fail err_corrupt("unexpected EOF in varint")
+    }
+    if (b0 & 0x80u8) == 0u8 {
+        return
+    }
+    loop (step: u64 = 1u64) {
+        if step >= 10u64 {
+            fail err_corrupt("varint u64 overflow")
+        }
+        let .Some(b) = r.u8() else {
+            fail err_corrupt("unexpected EOF in varint")
+        }
+        if step == 9u64 && b > 1u8 {
+            fail err_corrupt("varint u64 exceeds 64 bits")
+        }
+        if (b & 0x80u8) == 0u8 {
+            return
+        }
+        continue(step + 1u64)
+    }
 }
 
 /// Reads a ZigZag-encoded signed `i64` varint.

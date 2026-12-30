@@ -132,22 +132,34 @@ pub fn IndexWriter.rollback(mut writer: IndexWriter) {
     writer.pending_deletes.clear()
 }
 
+/// Sort helper pairing an owned term with its slot index in `postings`.
+priv struct TermSlot {
+    priv term: str
+    priv slot: u64
+}
+
 /// Mutable in-memory accumulator for one indexed field during segment construction.
+/// Uses an append-only `postings` arena + `term_to_slot` map so each term occurrence does
+/// a single hash lookup and in-place append with zero map removals or key clones on hits.
 priv struct FieldIndexBuilder {
     priv field: Field
     priv record_option: IndexRecordOption
     priv total_num_tokens: u64
     priv doc_token_counts: Vec<u32>
-    priv postings_map: std.SecureMap<str, Vec<Posting>>
+    priv terms: Vec<str>
+    priv postings: Vec<Vec<Posting>>
+    priv term_to_slot: std.SecureMap<str, u64>
 }
 
-priv fn FieldIndexBuilder.new(field: Field, record_option: IndexRecordOption) -> FieldIndexBuilder {
+priv fn FieldIndexBuilder.new(field: Field, record_option: IndexRecordOption, doc_cap: u64) -> FieldIndexBuilder {
     FieldIndexBuilder {
         field,
         record_option,
         total_num_tokens: 0u64,
-        doc_token_counts: [],
-        postings_map: std.SecureMap.with_key<str, Vec<Posting>>(deterministic_sip_key()),
+        doc_token_counts: Vec.with_capacity(doc_cap),
+        terms: Vec.with_capacity(64u64),
+        postings: Vec.with_capacity(64u64),
+        term_to_slot: std.SecureMap.with_key<str, u64>(deterministic_sip_key()),
     }
 }
 
@@ -159,43 +171,51 @@ priv fn FieldIndexBuilder.add_term_occurrence(
 ) {
     let record_pos: bool = b.record_option.has_positions()
     let record_freq: bool = b.record_option.has_freq()
-    let found_existing: bool = b.postings_map.contains(term_key)
-    if found_existing {
-        let .Some(list) = b.postings_map.remove(term_key) else { return }
-        let n = list.len()
-        if n > 0u64 && list[n - 1u64].doc_id == doc_id {
-            if record_freq {
-                list[n - 1u64].term_freq += 1u32
+    match b.term_to_slot.get_view(term_key) {
+        .Some(slot) => {
+            let n: u64 = b.postings[slot].len()
+            if n > 0u64 && b.postings[slot][n - 1u64].doc_id == doc_id {
+                if record_freq {
+                    b.postings[slot][n - 1u64].term_freq += 1u32
+                }
+                if record_pos {
+                    b.postings[slot][n - 1u64].positions.push(pos)
+                }
+            } else {
+                let positions: Vec<u32> = if record_pos { [pos] } else { [] }
+                b.postings[slot].push(Posting { doc_id, term_freq: 1u32, positions })
             }
-            if record_pos {
-                list[n - 1u64].positions.push(pos)
-            }
-        } else {
-            let positions: Vec<u32> = if record_pos { [pos] } else { [] }
-            list.push(Posting { doc_id, term_freq: 1u32, positions })
         }
-        b.postings_map.insert(term_key.clone(), move list)
-    } else {
-        let positions: Vec<u32> = if record_pos { [pos] } else { [] }
-        let list: Vec<Posting> = [Posting { doc_id, term_freq: 1u32, positions }]
-        b.postings_map.insert(term_key.clone(), move list)
+        .None => {
+            let slot: u64 = b.postings.len()
+            let positions: Vec<u32> = if record_pos { [pos] } else { [] }
+            b.postings.push([Posting { doc_id, term_freq: 1u32, positions }])
+            b.terms.push(term_key.clone())
+            b.term_to_slot.insert(term_key.clone(), slot)
+        }
     }
 }
 
 priv fn FieldIndexBuilder.finish(move b: FieldIndexBuilder) -> FieldInvertedIndex {
-    let keys: Vec<str> = Vec.with_capacity(b.postings_map.len())
-    for k in b.postings_map.keys_view() {
-        keys.push(k.clone())
+    let n_terms: u64 = b.terms.len()
+    let slots: Vec<TermSlot> = Vec.with_capacity(n_terms)
+    let idx: u64 = 0u64
+    for t in move b.terms {
+        slots.push(TermSlot { term: move t, slot: idx })
+        idx += 1u64
     }
-    keys.sort()
-    let terms: Vec<TermDictEntry> = Vec.with_capacity(keys.len())
-    let blob = std.bytes.Bytes.new()
-    for term in move keys {
-        let .Some(postings) = b.postings_map.remove(term) else { continue }
-        let doc_freq: u32 = postings.len().to_u32()
-        let (off, byte_len) = encode_posting_list(postings.view_of(), b.record_option, mut blob)
+    slots.sort_by { (a: TermSlot, c: TermSlot) -> Ordering =>
+        std.text.cmp(a.term, c.term)
+    }
+    let terms: Vec<TermDictEntry> = Vec.with_capacity(n_terms)
+    let est_blob: u64 = b.total_num_tokens * 3u64 + n_terms * 4u64
+    let blob = std.bytes.Bytes.with_capacity(est_blob)
+    for ts in move slots {
+        let p_slice = b.postings[ts.slot].view_of()
+        let doc_freq: u32 = p_slice.len().to_u32()
+        let (off, byte_len) = encode_posting_list(p_slice, b.record_option, mut blob)
         terms.push(TermDictEntry {
-            term,
+            term: move ts.term,
             doc_freq,
             posting_offset: off,
             posting_len: byte_len,
@@ -240,7 +260,7 @@ priv struct FieldFastBuilder {
     priv has_values: bool
 }
 
-priv fn new_fast_builder(entry: FieldEntry) -> FieldFastBuilder {
+priv fn new_fast_builder(entry: FieldEntry, doc_cap: u64) -> FieldFastBuilder {
     let kind: FastColumnKind = match entry.field_type {
         .Text(_) | .String(_) => .Str,
         .I64(_) => .I64,
@@ -249,16 +269,18 @@ priv fn new_fast_builder(entry: FieldEntry) -> FieldFastBuilder {
         .Bool(_) => .Bool,
         .Facet(_) => .Facet,
     }
+    let offsets: Vec<u32> = Vec.with_capacity(doc_cap + 1u64)
+    offsets.push(0u32)
     FieldFastBuilder {
         field: entry.field,
         kind,
-        offsets: [0u32],
-        i64s: [],
-        u64s: [],
-        f64s: [],
-        bools: [],
-        strs: [],
-        facets: [],
+        offsets,
+        i64s: if kind is .I64 { Vec.with_capacity(doc_cap) } else { [] },
+        u64s: if kind is .U64 { Vec.with_capacity(doc_cap) } else { [] },
+        f64s: if kind is .F64 { Vec.with_capacity(doc_cap) } else { [] },
+        bools: if kind is .Bool { Vec.with_capacity(doc_cap) } else { [] },
+        strs: if kind is .Str { Vec.with_capacity(doc_cap) } else { [] },
+        facets: if kind is .Facet { Vec.with_capacity(doc_cap) } else { [] },
         min_i64: 0i64,
         max_i64: 0i64,
         min_u64: 0u64,
@@ -333,41 +355,64 @@ priv fn build_and_write_segment(
     tokenizers: TokenizerManager,
 ) -> SegmentMeta needs { Directory } fails { Error } {
     let max_doc: u32 = docs.len().to_u32()
-    // Pre-allocate builders per schema field.
-    let idx_builders: Vec<FieldIndexBuilder> = []
-    let idx_pos_by_field: Vec<i64> = Vec.filled(schema.num_fields(), -1i64)
-    let fnm_cols: Vec<FieldNormColumn> = []
-    let fnm_pos_by_field: Vec<i64> = Vec.filled(schema.num_fields(), -1i64)
-    let fast_builders: Vec<FieldFastBuilder> = []
-    let fast_pos_by_field: Vec<i64> = Vec.filled(schema.num_fields(), -1i64)
+    let max_doc_u64: u64 = max_doc.to_u64()
+    let num_fields: u64 = schema.num_fields()
+
+    // Pre-allocate builders and pre-resolve per-field tokenizers once per segment.
+    let idx_builders: Vec<FieldIndexBuilder> = Vec.with_capacity(num_fields)
+    let idx_pos_by_field: Vec<i64> = Vec.filled(num_fields, -1i64)
+    let fnm_cols: Vec<FieldNormColumn> = Vec.with_capacity(num_fields)
+    let fnm_pos_by_field: Vec<i64> = Vec.filled(num_fields, -1i64)
+    let fast_builders: Vec<FieldFastBuilder> = Vec.with_capacity(num_fields)
+    let fast_pos_by_field: Vec<i64> = Vec.filled(num_fields, -1i64)
+    let field_analyzers: Vec<Option<TextAnalyzer>> = Vec.with_capacity(num_fields)
+    for _ in 0u64..num_fields {
+        field_analyzers.push(.None)
+    }
 
     for entry in schema.fields() {
         let fid_u64: u64 = entry.field.id.to_u64()
         if entry.index_record_option() is .Some(rec_opt) {
             idx_pos_by_field[fid_u64] = idx_builders.len().to_i64()
-            idx_builders.push(FieldIndexBuilder.new(entry.field, rec_opt))
+            idx_builders.push(FieldIndexBuilder.new(entry.field, rec_opt, max_doc_u64))
+            match entry.field_type {
+                .Text(opts) | .String(opts) => {
+                    if opts.indexing is .Some(tidx) {
+                        field_analyzers[fid_u64] = .Some(tokenizers.get(tidx.tokenizer)?)
+                    }
+                }
+                _ => {}
+            }
         }
         if entry.has_fieldnorms() {
             fnm_pos_by_field[fid_u64] = fnm_cols.len().to_i64()
-            fnm_cols.push(FieldNormColumn { field: entry.field, norms: Vec.filled(max_doc.to_u64(), 0u8) })
+            fnm_cols.push(FieldNormColumn { field: entry.field, norms: Vec.filled(max_doc_u64, 0u8) })
         }
         if entry.is_fast() {
             fast_pos_by_field[fid_u64] = fast_builders.len().to_i64()
-            fast_builders.push(new_fast_builder(entry))
+            fast_builders.push(new_fast_builder(entry, max_doc_u64))
         }
     }
 
-    let store_offsets: Vec<u64> = Vec.with_capacity(max_doc.to_u64() + 1u64)
+    let store_offsets: Vec<u64> = Vec.with_capacity(max_doc_u64 + 1u64)
     store_offsets.push(0u64)
-    let store_blob = std.bytes.Bytes.new()
+    let store_blob = std.bytes.Bytes.with_capacity(max_doc_u64 * 128u64 + 64u64)
+
+    // Reusable per-document scratch arrays (zero allocations per doc).
+    let field_token_counts: Vec<u32> = Vec.filled(num_fields, 0u32)
+    let field_next_pos: Vec<u32> = Vec.filled(num_fields, 0u32)
+    let field_seen_val: Vec<bool> = Vec.filled(num_fields, false)
+    let stored_doc = Document.new()
 
     // Process each document.
     let doc_id: u32 = 0u32
     for doc in docs {
-        let stored_doc = Document.new()
-        let field_token_counts: Vec<u32> = Vec.filled(schema.num_fields(), 0u32)
-        let field_next_pos: Vec<u32> = Vec.filled(schema.num_fields(), 0u32)
-        let field_seen_val: Vec<bool> = Vec.filled(schema.num_fields(), false)
+        stored_doc.field_values.clear()
+        for f in 0u64..num_fields {
+            field_token_counts[f] = 0u32
+            field_next_pos[f] = 0u32
+            field_seen_val[f] = false
+        }
 
         for fv in doc.field_values {
             let entry = schema.get_field_entry(fv.field)?
@@ -382,10 +427,9 @@ priv fn build_and_write_segment(
             if ipos >= 0i64 {
                 let ib_idx: u64 = ipos.to_u64()
                 match entry.field_type {
-                    .Text(opts) | .String(opts) => {
-                        if opts.indexing is .Some(tidx) {
+                    .Text(_) | .String(_) => {
+                        if field_analyzers[fid_u64] is .Some(analyzer) {
                             if fv.value is .Str(text) {
-                                let analyzer = tokenizers.get(tidx.tokenizer)?
                                 let toks = analyzer.tokenize(text)
                                 let base_pos: u32 = if field_seen_val[fid_u64] {
                                     field_next_pos[fid_u64]
@@ -724,7 +768,9 @@ pub fn IndexWriter.merge_segments(mut writer: IndexWriter) -> Option<SegmentMeta
     let merged_indices: Vec<FieldInvertedIndex> = []
     for entry in meta.schema.fields() {
         if entry.index_record_option() is .Some(rec_opt) {
-            let pmap = std.SecureMap.with_key<str, Vec<Posting>>(deterministic_sip_key())
+            let term_to_slot = std.SecureMap.with_key<str, u64>(deterministic_sip_key())
+            let merged_terms: Vec<str> = Vec.with_capacity(64u64)
+            let merged_postings: Vec<Vec<Posting>> = Vec.with_capacity(64u64)
             let doc_token_counts: Vec<u32> = Vec.with_capacity(total_alive.to_u64())
             let total_tokens: u64 = 0u64
 
@@ -747,7 +793,7 @@ pub fn IndexWriter.merge_segments(mut writer: IndexWriter) -> Option<SegmentMeta
                         }
                         for te in fidx.terms {
                             let src_postings = fidx.decode_postings(te)?
-                            let kept: Vec<Posting> = []
+                            let kept: Vec<Posting> = Vec.with_capacity(src_postings.len())
                             for p in move src_postings {
                                 let new_id = remap[seg_i][p.doc_id.to_u64()]
                                 if new_id != std.u32.MAX {
@@ -759,12 +805,18 @@ pub fn IndexWriter.merge_segments(mut writer: IndexWriter) -> Option<SegmentMeta
                                 }
                             }
                             if !kept.is_empty() {
-                                if pmap.contains(te.term) {
-                                    let .Some(existing) = pmap.remove(te.term) else { continue }
-                                    for kp in move kept { existing.push(move kp) }
-                                    pmap.insert(te.term.clone(), move existing)
-                                } else {
-                                    pmap.insert(te.term.clone(), move kept)
+                                match term_to_slot.get_view(te.term) {
+                                    .Some(slot) => {
+                                        for kp in move kept {
+                                            merged_postings[slot].push(move kp)
+                                        }
+                                    }
+                                    .None => {
+                                        let slot: u64 = merged_postings.len()
+                                        merged_postings.push(move kept)
+                                        merged_terms.push(te.term.clone())
+                                        term_to_slot.insert(te.term.clone(), slot)
+                                    }
                                 }
                             }
                         }
@@ -780,19 +832,24 @@ pub fn IndexWriter.merge_segments(mut writer: IndexWriter) -> Option<SegmentMeta
                 seg_i += 1u64
             }
 
-            let sorted_terms: Vec<str> = Vec.with_capacity(pmap.len())
-            for k in pmap.keys_view() {
-                sorted_terms.push(k.clone())
+            let n_terms: u64 = merged_terms.len()
+            let slots: Vec<TermSlot> = Vec.with_capacity(n_terms)
+            let s_idx: u64 = 0u64
+            for t in move merged_terms {
+                slots.push(TermSlot { term: move t, slot: s_idx })
+                s_idx += 1u64
             }
-            sorted_terms.sort()
-            let dict: Vec<TermDictEntry> = Vec.with_capacity(sorted_terms.len())
-            let blob = std.bytes.Bytes.new()
-            for term in move sorted_terms {
-                let .Some(ps) = pmap.remove(term) else { continue }
-                let df: u32 = ps.len().to_u32()
-                let (off, blen) = encode_posting_list(ps.view_of(), rec_opt, mut blob)
+            slots.sort_by { (a: TermSlot, c: TermSlot) -> Ordering =>
+                std.text.cmp(a.term, c.term)
+            }
+            let dict: Vec<TermDictEntry> = Vec.with_capacity(n_terms)
+            let blob = std.bytes.Bytes.with_capacity(total_tokens * 3u64 + n_terms * 4u64)
+            for ts in move slots {
+                let p_slice = merged_postings[ts.slot].view_of()
+                let df: u32 = p_slice.len().to_u32()
+                let (off, blen) = encode_posting_list(p_slice, rec_opt, mut blob)
                 dict.push(TermDictEntry {
-                    term,
+                    term: move ts.term,
                     doc_freq: df,
                     posting_offset: off,
                     posting_len: blen,
@@ -847,7 +904,7 @@ pub fn IndexWriter.merge_segments(mut writer: IndexWriter) -> Option<SegmentMeta
     let merged_fast: Vec<FieldFastColumn> = []
     for entry in meta.schema.fields() {
         if entry.is_fast() {
-            let fb = new_fast_builder(entry)
+            let fb = new_fast_builder(entry, total_alive.to_u64())
             let seg_k: u64 = 0u64
             while seg_k < readers.len() {
                 for d in 0u32..readers[seg_k].meta.max_doc {

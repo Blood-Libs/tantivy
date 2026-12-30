@@ -272,3 +272,58 @@ test "NgramTokenizer all-ngrams, prefix-only, non-ASCII UTF-8 offsets, and valid
     let bad_ord = try { let _ = TextAnalyzer.ngram(4u64, 2u64, false)?; false } catch { Error { kind, .. } => kind is .InvalidArgument }
     assert bad0 && bad_ord
 }
+
+test "v0.2.0: fused default tokenizer preserves positions across dropped long tokens and Unicode" {
+    let mgr = TokenizerManager.default()
+    let def = mgr.get("default")?
+    // 41-byte token must be dropped while keeping the next token's position incremented (+1 gap)
+    let long_tok = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let toks = def.tokenize("Hello $long_tok Ação WORLD 123")
+    assert toks.len() == 4u64
+    assert_tok(toks[0u64], 0u32, "hello", 0u64, 5u64)
+    assert toks[1u64].position == 2u32
+    assert toks[1u64].text == "ação"
+    assert toks[2u64].position == 3u32
+    assert toks[2u64].text == "world"
+    assert toks[3u64].position == 4u32
+    assert toks[3u64].text == "123"
+}
+
+test "v0.2.0: streaming BM25 scorer, search_count fast path, and ASCII fuzzy stack DP" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let title = sb.add_text_field("title", TextOptions.text_stored())
+        let idx = Index.create(sb.build())?
+        let w = idx.writer()
+        let d0 = Document.new()
+        d0.add_text(title, "compiler compiler optimizer")
+        let _ = w.add_document(move d0)?
+        let d1 = Document.new()
+        d1.add_text(title, "compiler kernel")
+        let _ = w.add_document(move d1)?
+        let d2 = Document.new()
+        d2.add_text(title, "compilre parser")
+        let _ = w.add_document(move d2)?
+        let _ = w.commit()?
+
+        let s = idx.searcher()?
+        let q_term = Query.term(Term.from_field_text(title, "compiler"))
+        assert s.search_count(q_term)? == 2u64
+        assert s.search_count(Query.all())? == 3u64
+        assert s.search_count(Query.empty())? == 0u64
+        let top = s.search_top_docs(q_term, TopDocs.with_limit(5u64))?
+        assert top.len() == 2u64
+        assert top[0u64].doc_address.doc_id == 0u32
+
+        // Transposition distance 1 matches "compilre" via ASCII stack DP fast path
+        let q_fuzzy = Query.fuzzy(title, "compiler", 1u8, true)
+        assert s.search_count(q_fuzzy)? == 3u64
+
+        // Tombstone delete must keep search_count exact on TermQuery
+        let _ = w.delete_term(Term.from_field_text(title, "kernel"))
+        let _ = w.commit()?
+        let s2 = idx.searcher()?
+        assert s2.search_count(q_term)? == 1u64
+        assert s2.search_count(Query.all())? == 2u64
+    }
+}

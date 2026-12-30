@@ -303,6 +303,114 @@ pub fn FieldInvertedIndex.decode_postings(idx: FieldInvertedIndex, entry: TermDi
     decode_posting_list(slice, entry.doc_freq, idx.record_option)?
 }
 
+/// Streams delta-encoded postings for `entry`, computing BM25 scores directly into `out`
+/// without allocating a temporary `Vec<Posting>` or decoding/allocating position arrays.
+priv fn score_postings_bm25(
+    idx: FieldInvertedIndex,
+    entry: TermDictEntry,
+    sr: SegmentReader,
+    fnm_col_opt: Option<u64>,
+    weight: Bm25Weight,
+) -> Vec<SegmentHit> fails { Error } {
+    let start: u64 = entry.posting_offset
+    let end: u64 = start + entry.posting_len.to_u64()
+    if end > idx.postings_blob.len() {
+        fail err_corrupt("posting slice out of bounds")
+    }
+    let slice: [u8] = idx.postings_blob.view_of()[start..end]
+    let r = std.bytes.Reader.new(slice)
+    let out: Vec<SegmentHit> = Vec.with_capacity(entry.doc_freq.to_u64())
+    let has_freq: bool = idx.record_option.has_freq()
+    let has_pos: bool = idx.record_option.has_positions()
+    let has_deletes: bool = !sr.deleted_bitset.is_empty()
+    let doc_acc: u32 = 0u32
+    for i in 0u32..entry.doc_freq {
+        let delta = read_var_u32(mut r)?
+        if i == 0u32 {
+            doc_acc = delta
+        } else {
+            let next = try {
+                doc_acc.checked_add(delta)?
+            } catch {
+                std.Overflow {} => fail err_corrupt("posting doc_id delta overflow")
+            }
+            doc_acc = next
+        }
+        let tf: u32 = if has_freq { read_var_u32(mut r)? } else { 1u32 }
+        if has_pos {
+            let pos_count = read_var_u64(mut r)?
+            if pos_count > r.remaining() {
+                fail err_corrupt("position count exceeds posting payload")
+            }
+            for _ in 0u64..pos_count {
+                skip_var_u64(mut r)?
+            }
+        }
+        if !has_deletes || !sr.deleted_bitset.contains(doc_acc) {
+            let fnm_id: u8 = match fnm_col_opt {
+                .Some(ci) => {
+                    let di: u64 = doc_acc.to_u64()
+                    if di < sr.fieldnorms[ci].norms.len() { sr.fieldnorms[ci].norms[di] } else { 0u8 }
+                }
+                .None => 1u8,
+            }
+            out.push(SegmentHit { doc_id: doc_acc, score: weight.score(fnm_id, tf) })
+        }
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in posting list")
+    }
+    out
+}
+
+/// Streams only `doc_id`s from `entry`'s posting list into `bs`, skipping frequency and
+/// position varints with zero heap allocations.
+priv fn collect_doc_ids_into_bitset(
+    idx: FieldInvertedIndex,
+    entry: TermDictEntry,
+    mut bs: BitSet,
+) fails { Error } {
+    let start: u64 = entry.posting_offset
+    let end: u64 = start + entry.posting_len.to_u64()
+    if end > idx.postings_blob.len() {
+        fail err_corrupt("posting slice out of bounds")
+    }
+    let slice: [u8] = idx.postings_blob.view_of()[start..end]
+    let r = std.bytes.Reader.new(slice)
+    let has_freq: bool = idx.record_option.has_freq()
+    let has_pos: bool = idx.record_option.has_positions()
+    let doc_acc: u32 = 0u32
+    for i in 0u32..entry.doc_freq {
+        let delta = read_var_u32(mut r)?
+        if i == 0u32 {
+            doc_acc = delta
+        } else {
+            let next = try {
+                doc_acc.checked_add(delta)?
+            } catch {
+                std.Overflow {} => fail err_corrupt("posting doc_id delta overflow")
+            }
+            doc_acc = next
+        }
+        if has_freq {
+            skip_var_u64(mut r)?
+        }
+        if has_pos {
+            let pos_count = read_var_u64(mut r)?
+            if pos_count > r.remaining() {
+                fail err_corrupt("position count exceeds posting payload")
+            }
+            for _ in 0u64..pos_count {
+                skip_var_u64(mut r)?
+            }
+        }
+        let _ = bs.insert(doc_acc)
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in posting list")
+    }
+}
+
 /// Convenience lookup: finds `term` and decodes its posting list (empty `Vec` if absent).
 pub fn FieldInvertedIndex.postings_for_term(idx: FieldInvertedIndex, term: str) -> Vec<Posting> fails { Error } {
     match idx.find_term(term) {
@@ -313,7 +421,11 @@ pub fn FieldInvertedIndex.postings_for_term(idx: FieldInvertedIndex, term: str) 
 
 /// Serializes a list of [[FieldInvertedIndex]] sections into `.idx` binary format.
 pub fn encode_inverted_indices(indices: [FieldInvertedIndex]) -> Vec<u8> {
-    let buf = std.bytes.Bytes.new()
+    let est: u64 = 16u64
+    for idx in indices {
+        est += 24u64 + idx.doc_token_counts.len() * 2u64 + idx.terms.len() * 20u64 + idx.postings_blob.len()
+    }
+    let buf = std.bytes.Bytes.with_capacity(est)
     write_header(mut buf, TAG_IDX)
     write_var_u64(mut buf, indices.len())
     for idx in indices {
@@ -404,7 +516,11 @@ pub struct FieldNormColumn {
 
 /// Encodes per-field quantized fieldnorms into `.fnm` binary format.
 pub fn encode_fieldnorms(cols: [FieldNormColumn]) -> Vec<u8> {
-    let buf = std.bytes.Bytes.new()
+    let est: u64 = 16u64
+    for col in cols {
+        est += 8u64 + col.norms.len()
+    }
+    let buf = std.bytes.Bytes.with_capacity(est)
     write_header(mut buf, TAG_FNM)
     write_var_u64(mut buf, cols.len())
     for col in cols {
@@ -476,7 +592,8 @@ pub fn DocStore.raw_doc_bytes(store: DocStore, doc_id: u32) -> [u8] fails { Erro
 
 /// Encodes `store` into `.store` binary format.
 pub fn encode_doc_store(store: DocStore) -> Vec<u8> {
-    let buf = std.bytes.Bytes.new()
+    let est: u64 = 16u64 + store.offsets.len() * 2u64 + store.blob.len()
+    let buf = std.bytes.Bytes.with_capacity(est)
     write_header(mut buf, TAG_STORE)
     write_var_u64(mut buf, store.offsets.len())
     let prev: u64 = 0u64
@@ -538,7 +655,7 @@ pub struct FieldFastColumn {
 
 /// Encodes all fast-field columns of a segment into `.fast` binary format.
 pub fn encode_fast_fields(cols: [FieldFastColumn]) -> Vec<u8> {
-    let buf = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.with_capacity(128u64 + cols.len() * 512u64)
     write_header(mut buf, TAG_FAST)
     write_var_u64(mut buf, cols.len())
     for fc in cols {
@@ -790,6 +907,19 @@ pub fn SegmentReader.fieldnorm_reader(sr: SegmentReader, field: Field) -> FieldN
         }
     }
     FieldNormReader.constant(sr.meta.max_doc, 1u32)
+}
+
+/// Returns the index into `sr.fieldnorms` for `field`, if present.
+priv fn segment_fieldnorm_col_pos(sr: SegmentReader, field: Field) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = sr.fieldnorms.len()
+    while i < n {
+        if sr.fieldnorms[i].field == field {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
 }
 
 /// Returns the quantized `fieldnorm_id` for `(field, doc_id)` (1 if fieldnorms disabled).

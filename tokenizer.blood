@@ -273,22 +273,120 @@ pub fn portuguese_stop_words() -> Vec<str> {
     ]
 }
 
+@inline
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_ascii_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
+}
+
+/// Lowercases `slice` (known valid UTF-8) in one pass:
+/// - Pure lowercase ASCII -> single direct copy (zero extra scan/alloc).
+/// - Pure ASCII with uppercase -> single `Bytes` lowercase pass.
+/// - Non-ASCII -> `std.text.lower`.
+priv fn lowercase_utf8_slice(bytes: [u8], start: u64, end: u64, text: str) -> str {
+    let has_upper: bool = false
+    let has_non_ascii: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bytes[i]
+        if b >= 0x80u8 {
+            has_non_ascii = true
+            break
+        }
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+        }
+        i += 1u64
+    }
+    if has_non_ascii {
+        return std.text.lower(text[start..end])
+    }
+    if !has_upper {
+        return text[start..end].clone()
+    }
+    let len: u64 = end - start
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let j: u64 = start
+    while j < end {
+        let b: u8 = bytes[j]
+        buf.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        j += 1u64
+    }
+    buf.into_str_lossy()
+}
+
+priv fn lowercase_token_in_place(mut tok_text: str) {
+    let bytes: [u8] = tok_text
+    let n: u64 = bytes.len()
+    let has_upper: bool = false
+    let has_non_ascii: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b >= 0x80u8 {
+            has_non_ascii = true
+            break
+        }
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+        }
+        i += 1u64
+    }
+    if has_non_ascii {
+        tok_text = std.text.lower(tok_text)
+        return
+    }
+    if !has_upper {
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b: u8 = bytes[j]
+        buf.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        j += 1u64
+    }
+    tok_text = buf.into_str_lossy()
+}
+
 priv fn tokenize_simple(text: str) -> Vec<Token> {
-    let out: Vec<Token> = []
-    let n: u64 = text.len()
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let out: Vec<Token> = Vec.with_capacity(n / 6u64 + 2u64)
     let i: u64 = 0u64
     let pos: u32 = 0u32
     while i < n {
-        let d = std.text.decode_char(text, i)
-        if is_unicode_alnum(d.c) {
+        let b0: u8 = bytes[i]
+        let is_alnum: bool = false
+        let step0: u64 = 1u64
+        if b0 < 0x80u8 {
+            is_alnum = is_ascii_alnum_byte(b0)
+        } else {
+            let d = std.text.decode_char(text, i)
+            is_alnum = is_unicode_alnum(d.c)
+            step0 = d.len
+        }
+        if is_alnum {
             let start: u64 = i
-            i += d.len
+            i += step0
             while i < n {
-                let d2 = std.text.decode_char(text, i)
-                if !is_unicode_alnum(d2.c) {
-                    break
+                let b: u8 = bytes[i]
+                if b < 0x80u8 {
+                    if !is_ascii_alnum_byte(b) {
+                        break
+                    }
+                    i += 1u64
+                } else {
+                    let d2 = std.text.decode_char(text, i)
+                    if !is_unicode_alnum(d2.c) {
+                        break
+                    }
+                    i += d2.len
                 }
-                i += d2.len
             }
             out.push(Token {
                 offset_from: start,
@@ -299,7 +397,61 @@ priv fn tokenize_simple(text: str) -> Vec<Token> {
             })
             pos += 1u32
         } else {
-            i += d.len
+            i += step0
+        }
+    }
+    out
+}
+
+/// Fused single-pass fast path for Tantivy's `"default"` pipeline:
+/// `SimpleTokenizer` + `RemoveLong(length_limit)` + `LowerCaser`.
+priv fn tokenize_simple_remove_long_lower(text: str, length_limit: u64) -> Vec<Token> {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let out: Vec<Token> = Vec.with_capacity(n / 6u64 + 2u64)
+    let i: u64 = 0u64
+    let pos: u32 = 0u32
+    while i < n {
+        let b0: u8 = bytes[i]
+        let is_alnum: bool = false
+        let step0: u64 = 1u64
+        if b0 < 0x80u8 {
+            is_alnum = is_ascii_alnum_byte(b0)
+        } else {
+            let d = std.text.decode_char(text, i)
+            is_alnum = is_unicode_alnum(d.c)
+            step0 = d.len
+        }
+        if is_alnum {
+            let start: u64 = i
+            i += step0
+            while i < n {
+                let b: u8 = bytes[i]
+                if b < 0x80u8 {
+                    if !is_ascii_alnum_byte(b) {
+                        break
+                    }
+                    i += 1u64
+                } else {
+                    let d2 = std.text.decode_char(text, i)
+                    if !is_unicode_alnum(d2.c) {
+                        break
+                    }
+                    i += d2.len
+                }
+            }
+            if i - start < length_limit {
+                out.push(Token {
+                    offset_from: start,
+                    offset_to: i,
+                    position: pos,
+                    text: lowercase_utf8_slice(bytes, start, i, text),
+                    position_length: 1u32,
+                })
+            }
+            pos += 1u32
+        } else {
+            i += step0
         }
     }
     out
@@ -319,21 +471,39 @@ priv fn tokenize_raw(text: str) -> Vec<Token> {
 }
 
 priv fn tokenize_whitespace(text: str) -> Vec<Token> {
-    let out: Vec<Token> = []
-    let n: u64 = text.len()
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let out: Vec<Token> = Vec.with_capacity(n / 6u64 + 2u64)
     let i: u64 = 0u64
     let pos: u32 = 0u32
     while i < n {
-        let d = std.text.decode_char(text, i)
-        if !is_unicode_whitespace(d.c) {
+        let b0: u8 = bytes[i]
+        let is_ws: bool = false
+        let step0: u64 = 1u64
+        if b0 < 0x80u8 {
+            is_ws = is_ascii_ws_byte(b0)
+        } else {
+            let d = std.text.decode_char(text, i)
+            is_ws = is_unicode_whitespace(d.c)
+            step0 = d.len
+        }
+        if !is_ws {
             let start: u64 = i
-            i += d.len
+            i += step0
             while i < n {
-                let d2 = std.text.decode_char(text, i)
-                if is_unicode_whitespace(d2.c) {
-                    break
+                let b: u8 = bytes[i]
+                if b < 0x80u8 {
+                    if is_ascii_ws_byte(b) {
+                        break
+                    }
+                    i += 1u64
+                } else {
+                    let d2 = std.text.decode_char(text, i)
+                    if is_unicode_whitespace(d2.c) {
+                        break
+                    }
+                    i += d2.len
                 }
-                i += d2.len
             }
             out.push(Token {
                 offset_from: start,
@@ -344,7 +514,7 @@ priv fn tokenize_whitespace(text: str) -> Vec<Token> {
             })
             pos += 1u32
         } else {
-            i += d.len
+            i += step0
         }
     }
     out
@@ -462,6 +632,12 @@ pub fn TextAnalyzer.filter_remove_long(move a: TextAnalyzer, length_limit: u64) 
 
 /// Executes the analyzer pipeline over `text`, returning all surviving [[Token]]s with byte offsets and positions.
 pub fn TextAnalyzer.tokenize(a: TextAnalyzer, text: str) -> Vec<Token> {
+    // Fused single-pass fast path for the default pipeline (`Simple` + `RemoveLong` + `LowerCaser`).
+    if a.base is .Simple && a.filters.len() == 2u64 {
+        if a.filters[0u64] is .RemoveLong { length_limit } && a.filters[1u64] is .LowerCaser {
+            return tokenize_simple_remove_long_lower(text, length_limit)
+        }
+    }
     let tokens: Vec<Token> = match a.base {
         .Simple => tokenize_simple(text),
         .Raw => tokenize_raw(text),
@@ -472,7 +648,7 @@ pub fn TextAnalyzer.tokenize(a: TextAnalyzer, text: str) -> Vec<Token> {
         match flt {
             .LowerCaser => {
                 for tok in mut tokens {
-                    tok.text = std.text.lower(tok.text)
+                    lowercase_token_in_place(mut tok.text)
                 }
             }
             .AsciiFolding => {
@@ -492,13 +668,22 @@ pub fn TextAnalyzer.tokenize(a: TextAnalyzer, text: str) -> Vec<Token> {
                 tokens = move kept
             }
             .RemoveLong { length_limit } => {
-                let kept: Vec<Token> = Vec.with_capacity(tokens.len())
-                for tok in move tokens {
-                    if tok.text.len() < length_limit {
-                        kept.push(move tok)
+                let any_long: bool = for tok in tokens {
+                    if tok.text.len() >= length_limit {
+                        break true
                     }
+                } else {
+                    false
                 }
-                tokens = move kept
+                if any_long {
+                    let kept: Vec<Token> = Vec.with_capacity(tokens.len())
+                    for tok in move tokens {
+                        if tok.text.len() < length_limit {
+                            kept.push(move tok)
+                        }
+                    }
+                    tokens = move kept
+                }
             }
         }
     }
