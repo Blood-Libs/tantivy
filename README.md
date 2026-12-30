@@ -1,7 +1,7 @@
 # `tantivy` for Blood (`v0.0.26`)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/tantivy@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/tantivy@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Embedded full-text search engine core written in **100% pure Blood** (`caps: []`, `0 unsafe`, zero FFI, `wasm32-unknown-unknown` compatible), inspired by [`quickwit-oss/tantivy`](https://github.com/quickwit-oss/tantivy) (MIT).
@@ -123,24 +123,25 @@ blood lint
 ```
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `quickwit-oss/tantivy` 0.28.0-dev using identical fixtures, identical FNV-1a 64-bit output checksums (`14535089998324763215`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `quickwit-oss/tantivy` 0.28.0-dev using identical fixtures, identical FNV-1a 64-bit output checksums (`14535089998324763215`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Create an in-memory `RamDirectory` index, index 400 documents (title, body, facet, u64 price), commit, and run 30 BM25 queries (single terms, boolean `AND`/`OR`/`-`, exact phrases, ranges, facets).
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 2.375 ms/call | 4.156 ms/call | **Blood 1.75× faster** |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 4224 KiB | 16068 KiB | -74% |
-| **Native ELF binary** (stripped release) | 783.0 KiB | 4445.4 KiB | -82% |
-| **Release build time** (cold) | 5.8s | 77.9s | 13.4× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 4.183 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 536.2 KiB / **178.1 KiB** | N/A | Freestanding Blood only |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 302.7 KiB / **124.5 KiB** | N/A | Freestanding Blood only |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=28 executed=28 passed=28 failed=0 skipped=0 refused=0` (1.53s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 1.263 ms/call | 3.547 ms/call | **Blood 2.81× faster** |
+| **`v0.1.0` → `v0.2.0` speedup** | `2.375 ms` → **`1.263 ms`** | — | **1.88× faster** (1.97× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 4248 KiB | 16112 KiB | -74% |
+| **Native ELF binary** (stripped release) | 801.3 KiB | 4445.4 KiB | -82% |
+| **Release build time** (cold) | 4.7s | 77.9s | 16.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 2.122 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 539.6 KiB / **179.0 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 314.6 KiB / **130.2 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=30 executed=30 passed=30 failed=0 skipped=0 refused=0` (1.93s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Caveat: in this ephemeral in-RAM 400-doc benchmark, Blood is 1.75× faster with 74% lower RSS (`4.2 MB` vs `16.1 MB`) because Rust `tantivy` allocates a 15 MB writer arena engineered for multi-GB persistent disk (`mmap`) indexes where Rust Tantivy excels. Blood also compiles to freestanding WASM32 (`124.5 KiB` Oz gz, 0 host imports), whereas Rust `tantivy` does not compile freestanding (`uuid`/`getrandom`/threads).
+> **Honest note:** In `v0.2.0`, `term_to_slot` postings, a fused ASCII tokenizer, and streaming BM25 achieved a **1.88× speedup** (`2.375 ms` → `1.263 ms`, **2.81× faster than Rust**). Caveat: this is an ephemeral 400-doc in-RAM workload where Rust `tantivy` pays a 15 MB writer arena designed for multi-GB persistent `mmap` indexes (where Rust Tantivy excels). Blood also runs 100% freestanding in WASM32 (`130.2 KiB` Oz gz), whereas Rust `tantivy` does not compile freestanding (`uuid`/`getrandom`/threads).
 <!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
