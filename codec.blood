@@ -1,0 +1,336 @@
+/// Deterministic binary encoding and decoding primitives (varint, zigzag, delta-encoded lists,
+/// bitsets, strings, and section framing) used by segments, metadata, and Directory snapshots.
+namespace tantivy
+
+/// Format magic prefix for all binary artifacts emitted by this package (`TVY1`).
+pub const FORMAT_MAGIC: u32 = 0x3159_5654u32
+
+/// Format version byte for binary compatibility validation.
+pub const FORMAT_VERSION: u8 = 1u8
+
+/// Writes an unsigned LEB128 varint (`u64`) into `buf`.
+pub fn write_var_u64(mut buf: std.bytes.Bytes, value: u64) {
+    let v: u64 = value
+    while v >= 0x80u64 {
+        buf.push_byte(((v & 0x7fu64) | 0x80u64).to_u8())
+        v = v >> 7u64
+    }
+    buf.push_byte(v.to_u8())
+}
+
+/// Writes an unsigned LEB128 varint (`u32`) into `buf`.
+pub fn write_var_u32(mut buf: std.bytes.Bytes, value: u32) {
+    write_var_u64(mut buf, value.to_u64())
+}
+
+/// ZigZag-encodes a signed `i64` into an unsigned `u64` (small magnitudes stay small varints).
+@overflow(wrap)
+pub fn zigzag_encode_i64(v: i64) -> u64 {
+    let uv: u64 = v.to_u64()
+    let sign: u64 = (v >> 63i64).to_u64()
+    (uv << 1u64) ^ sign
+}
+
+/// Decodes a ZigZag-encoded `u64` back to `i64`.
+@overflow(wrap)
+pub fn zigzag_decode_i64(z: u64) -> i64 {
+    let half: u64 = z >> 1u64
+    let mask: u64 = 0u64.wrapping_sub(z & 1u64)
+    (half ^ mask).to_i64()
+}
+
+/// Writes a ZigZag-encoded `i64` varint into `buf`.
+pub fn write_var_i64(mut buf: std.bytes.Bytes, value: i64) {
+    write_var_u64(mut buf, zigzag_encode_i64(value))
+}
+
+/// Writes an IEEE-754 `f64` in little-endian raw bits.
+pub fn write_f64(mut buf: std.bytes.Bytes, value: f64) {
+    buf.push_u64_le(value.to_bits())
+}
+
+/// Writes a boolean as a single byte (`0` or `1`).
+pub fn write_bool(mut buf: std.bytes.Bytes, value: bool) {
+    buf.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+/// Writes a varint-length-prefixed UTF-8 string.
+pub fn write_str(mut buf: std.bytes.Bytes, s: str) {
+    write_var_u64(mut buf, s.len())
+    buf.push_str(s)
+}
+
+/// Writes a varint-length-prefixed raw byte slice.
+pub fn write_bytes(mut buf: std.bytes.Bytes, data: [u8]) {
+    write_var_u64(mut buf, data.len())
+    buf.push_bytes(data)
+}
+
+/// Writes a non-decreasing list of `u32` values using delta + ULEB128 varint encoding.
+pub fn write_delta_u32s(mut buf: std.bytes.Bytes, vals: [u32]) {
+    write_var_u64(mut buf, vals.len())
+    let prev: u32 = 0u32
+    for v in vals {
+        let delta: u32 = if v >= prev { v - prev } else { 0u32 }
+        write_var_u32(mut buf, delta)
+        prev = v
+    }
+}
+
+/// Writes the common `FORMAT_MAGIC`, `FORMAT_VERSION`, and a 1-byte `section_tag`.
+pub fn write_header(mut buf: std.bytes.Bytes, section_tag: u8) {
+    buf.push_u32_le(FORMAT_MAGIC)
+    buf.push_byte(FORMAT_VERSION)
+    buf.push_byte(section_tag)
+}
+
+/// Reads and validates the header (`FORMAT_MAGIC`, `FORMAT_VERSION`, and expected `section_tag`).
+pub fn read_header(mut r: std.bytes.Reader, expected_tag: u8) fails { Error } {
+    let .Some(magic) = r.u32_le() else {
+        fail err_corrupt("truncated binary header (magic)")
+    }
+    if magic != FORMAT_MAGIC {
+        fail err_corrupt("invalid format magic")
+    }
+    let .Some(ver) = r.u8() else {
+        fail err_corrupt("truncated binary header (version)")
+    }
+    if ver != FORMAT_VERSION {
+        fail err_corrupt("unsupported format version: $ver")
+    }
+    let .Some(tag) = r.u8() else {
+        fail err_corrupt("truncated binary header (section tag)")
+    }
+    if tag != expected_tag {
+        fail err_corrupt("unexpected section tag: got $tag, expected $expected_tag")
+    }
+}
+
+/// Reads a single byte from `r`, failing with `CorruptFormat` at EOF.
+pub fn read_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(b) = r.u8() else {
+        fail err_corrupt("unexpected EOF reading u8")
+    }
+    b
+}
+
+/// Reads a little-endian `u32` from `r`.
+pub fn read_u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(v) = r.u32_le() else {
+        fail err_corrupt("unexpected EOF reading u32")
+    }
+    v
+}
+
+/// Reads a little-endian `u64` from `r`.
+pub fn read_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(v) = r.u64_le() else {
+        fail err_corrupt("unexpected EOF reading u64")
+    }
+    v
+}
+
+/// Reads an unsigned LEB128 varint (`u64`) from `r`, rejecting overflow and truncation.
+pub fn read_var_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    loop (step: u64 = 0u64) {
+        if step >= 10u64 {
+            fail err_corrupt("varint u64 overflow")
+        }
+        let .Some(b) = r.u8() else {
+            fail err_corrupt("unexpected EOF in varint")
+        }
+        if step == 9u64 && b > 1u8 {
+            fail err_corrupt("varint u64 exceeds 64 bits")
+        }
+        let low: u64 = (b & 0x7fu8).to_u64()
+        result = result | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            break result
+        }
+        shift += 7u64
+        continue(step + 1u64)
+    }
+}
+
+/// Reads an unsigned LEB128 varint constrained to `u32`.
+pub fn read_var_u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let v = read_var_u64(mut r)?
+    if v > std.u32.MAX.to_u64() {
+        fail err_corrupt("varint exceeds u32 range")
+    }
+    v.to_u32()
+}
+
+/// Reads a ZigZag-encoded signed `i64` varint.
+pub fn read_var_i64(mut r: std.bytes.Reader) -> i64 fails { Error } {
+    let z = read_var_u64(mut r)?
+    zigzag_decode_i64(z)
+}
+
+/// Reads an IEEE-754 `f64` from little-endian raw bits.
+pub fn read_f64(mut r: std.bytes.Reader) -> f64 fails { Error } {
+    let bits = read_u64(mut r)?
+    std.f64.from_bits(bits)
+}
+
+/// Reads a boolean byte (`0` or `1`).
+pub fn read_bool(mut r: std.bytes.Reader) -> bool fails { Error } {
+    let b = read_u8(mut r)?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail err_corrupt("invalid bool byte: $b")
+    }
+}
+
+/// Reads a varint-length-prefixed UTF-8 string.
+pub fn read_str(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = read_var_u64(mut r)?
+    if n > r.remaining() {
+        fail err_corrupt("truncated string payload")
+    }
+    let .Some(slice) = r.take(n) else {
+        fail err_corrupt("truncated string payload")
+    }
+    try {
+        std.text.from_utf8_slice(slice)?
+    } catch {
+        std.Malformed { at } => fail err_corrupt("invalid UTF-8 at byte $at")
+    }
+}
+
+/// Reads a varint-length-prefixed raw byte vector.
+pub fn read_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { Error } {
+    let n = read_var_u64(mut r)?
+    if n > r.remaining() {
+        fail err_corrupt("truncated bytes payload")
+    }
+    let .Some(slice) = r.take(n) else {
+        fail err_corrupt("truncated bytes payload")
+    }
+    slice.to_vec()
+}
+
+/// Reads a delta + ULEB128 varint encoded list of `u32` values.
+pub fn read_delta_u32s(mut r: std.bytes.Reader) -> Vec<u32> fails { Error } {
+    let count = read_var_u64(mut r)?
+    if count > r.remaining() {
+        fail err_corrupt("delta list count exceeds remaining bytes")
+    }
+    let out: Vec<u32> = Vec.with_capacity(count)
+    let acc: u32 = 0u32
+    for _ in 0u64..count {
+        let delta = read_var_u32(mut r)?
+        let next = try {
+            acc.checked_add(delta)?
+        } catch {
+            std.Overflow {} => fail err_corrupt("delta u32 overflow")
+        }
+        acc = next
+        out.push(acc)
+    }
+    out
+}
+
+/// Compact bitset backed by `Vec<u64>` words, used for delete tombstones and doc sets.
+@derive(Eq)
+pub struct BitSet {
+    priv max_value: u32
+    priv words: Vec<u64>
+    priv count: u32
+}
+
+/// Creates an empty [[BitSet]] capable of storing bits in `0..max_value`.
+pub fn BitSet.with_max_value(max_value: u32) -> BitSet {
+    let num_words: u64 = (max_value.to_u64() + 63u64) / 64u64
+    BitSet {
+        max_value,
+        words: Vec.filled(num_words, 0u64),
+        count: 0u32,
+    }
+}
+
+/// Capacity upper bound (`max_value`).
+pub fn BitSet.max_value(bs: BitSet) -> u32 {
+    bs.max_value
+}
+
+/// Number of set bits.
+pub fn BitSet.len(bs: BitSet) -> u32 {
+    bs.count
+}
+
+/// Returns `true` if no bits are set.
+pub fn BitSet.is_empty(bs: BitSet) -> bool {
+    bs.count == 0u32
+}
+
+/// Tests whether `bit` is set (returns `false` if out of range).
+pub fn BitSet.contains(bs: BitSet, bit: u32) -> bool {
+    if bit >= bs.max_value {
+        return false
+    }
+    let word_idx: u64 = (bit >> 6u32).to_u64()
+    let bit_mask: u64 = 1u64 << (bit & 63u32).to_u64()
+    (bs.words[word_idx] & bit_mask) != 0u64
+}
+
+/// Sets `bit` and returns `true` if it was newly inserted (was previously unset).
+pub fn BitSet.insert(mut bs: BitSet, bit: u32) -> bool {
+    if bit >= bs.max_value {
+        return false
+    }
+    let word_idx: u64 = (bit >> 6u32).to_u64()
+    let bit_mask: u64 = 1u64 << (bit & 63u32).to_u64()
+    let cur: u64 = bs.words[word_idx]
+    if (cur & bit_mask) != 0u64 {
+        return false
+    }
+    bs.words[word_idx] = cur | bit_mask
+    bs.count += 1u32
+    true
+}
+
+/// Serializes `bs` deterministically into `buf`.
+pub fn BitSet.encode(bs: BitSet, mut buf: std.bytes.Bytes) {
+    write_var_u32(mut buf, bs.max_value)
+    write_var_u32(mut buf, bs.count)
+    write_var_u64(mut buf, bs.words.len())
+    for w in bs.words {
+        buf.push_u64_le(w)
+    }
+}
+
+/// Deserializes a [[BitSet]] from `r`, verifying word count and popcount consistency.
+pub fn BitSet.decode(mut r: std.bytes.Reader) -> BitSet fails { Error } {
+    let max_value = read_var_u32(mut r)?
+    let declared_count = read_var_u32(mut r)?
+    let num_words = read_var_u64(mut r)?
+    let expected_words: u64 = (max_value.to_u64() + 63u64) / 64u64
+    if num_words != expected_words {
+        fail err_corrupt("bitset word count mismatch")
+    }
+    let words: Vec<u64> = Vec.with_capacity(num_words)
+    let actual_count: u64 = 0u64
+    for _ in 0u64..num_words {
+        let w = read_u64(mut r)?
+        actual_count += w.popcount()
+        words.push(w)
+    }
+    if actual_count != declared_count.to_u64() {
+        fail err_corrupt("bitset popcount mismatch")
+    }
+    BitSet { max_value, words, count: declared_count }
+}
+
+/// Deterministic SipKey used for pure HashDoS-resistant `std.SecureMap` instances (`caps: []`).
+pub fn deterministic_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x74u8, 0x61u8, 0x6eu8, 0x74u8, 0x69u8, 0x76u8, 0x79u8, 0x2du8,
+        0x62u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x2du8, 0x76u8, 0x31u8,
+    ])
+}

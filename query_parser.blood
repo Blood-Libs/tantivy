@@ -1,0 +1,1034 @@
+/// Full Tantivy-style `QueryParser`: `+must`, `-must_not`, `AND`/`OR`/`NOT`, parentheses,
+/// `"exact phrase"~slop`, `field:term`, `field:[a TO b]` / `{a TO b}`, `prefix*`, `term~1`,
+/// `term^2.5`, multi-field expansion, per-field boosts/fuzzy config, and schema-aware analysis.
+namespace tantivy
+
+/// Schema-aware query parser converting Tantivy query strings into executable [[Query]] ASTs.
+pub struct QueryParser {
+    priv schema: Schema
+    priv tokenizers: TokenizerManager
+    priv default_fields: Vec<Field>
+    priv conjunction_by_default: bool
+    priv field_boosts: Map<u32, f64>
+    priv field_fuzzy: Map<u32, FuzzyConfig>
+}
+
+/// Creates a [[QueryParser]] configured from `index` and `default_fields`.
+pub fn QueryParser.for_index(index: Index, move default_fields: Vec<Field>) -> QueryParser {
+    QueryParser {
+        schema: index.schema(),
+        tokenizers: index.tokenizers(),
+        default_fields,
+        conjunction_by_default: false,
+        field_boosts: Map.new<u32, f64>(),
+        field_fuzzy: Map.new<u32, FuzzyConfig>(),
+    }
+}
+
+/// Creates a [[QueryParser]] directly from `schema`, `default_fields`, and `tokenizers`.
+pub fn QueryParser.new(
+    move schema: Schema,
+    move default_fields: Vec<Field>,
+    move tokenizers: TokenizerManager,
+) -> QueryParser {
+    QueryParser {
+        schema,
+        tokenizers,
+        default_fields,
+        conjunction_by_default: false,
+        field_boosts: Map.new<u32, f64>(),
+        field_fuzzy: Map.new<u32, FuzzyConfig>(),
+    }
+}
+
+/// Switches implicit space-separated terms between disjunction (`false`, default) and conjunction (`true`).
+pub fn QueryParser.set_conjunction_by_default(mut qp: QueryParser, enabled: bool) {
+    qp.conjunction_by_default = enabled
+}
+
+/// Sets a multiplicative boost applied whenever `field` is searched.
+pub fn QueryParser.set_field_boost(mut qp: QueryParser, field: Field, boost: f64) {
+    qp.field_boosts.insert(field.id, boost)
+}
+
+/// Enables automatic fuzzy matching on bare terms targeting `field`.
+pub fn QueryParser.set_field_fuzzy(mut qp: QueryParser, field: Field, cfg: FuzzyConfig) {
+    qp.field_fuzzy.insert(field.id, cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum QTokKind {
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Plus
+    Minus
+    Colon
+    Caret
+    Tilde
+    Star
+    And
+    Or
+    Not
+    To
+    Phrase(str)
+    Word(str)
+}
+
+@derive(Eq, Show)
+priv struct QTok {
+    priv kind: QTokKind
+    priv ws_before: bool
+    priv pos: u64
+}
+
+priv fn is_q_special(b: u8) -> bool {
+    b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}'
+        || b == '+' || b == ':' || b == '^' || b == '~' || b == '*'
+        || b == '"' || b == '\''
+}
+
+priv fn is_q_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn lex_query(input: str) -> Vec<QTok> fails { Error } {
+    let toks: Vec<QTok> = []
+    let n: u64 = input.len()
+    let i: u64 = 0u64
+    let saw_ws: bool = true
+
+    while i < n {
+        let b: u8 = input.byte(i)
+        if is_q_ws(b) {
+            saw_ws = true
+            i += 1u64
+            continue
+        }
+        let start_pos: u64 = i
+        let ws_before: bool = saw_ws
+        saw_ws = false
+
+        if b == '(' { toks.push(QTok { kind: .LParen, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == ')' { toks.push(QTok { kind: .RParen, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == '[' { toks.push(QTok { kind: .LBracket, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == ']' { toks.push(QTok { kind: .RBracket, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == '{' { toks.push(QTok { kind: .LBrace, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == '}' { toks.push(QTok { kind: .RBrace, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == '+' { toks.push(QTok { kind: .Plus, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == '-' { toks.push(QTok { kind: .Minus, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == ':' { toks.push(QTok { kind: .Colon, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == '^' { toks.push(QTok { kind: .Caret, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == '~' { toks.push(QTok { kind: .Tilde, ws_before, pos: start_pos }); i += 1u64; continue }
+        if b == '*' { toks.push(QTok { kind: .Star, ws_before, pos: start_pos }); i += 1u64; continue }
+
+        if b == '"' || b == '\'' {
+            let delim: u8 = b
+            i += 1u64
+            let buf = std.bytes.Bytes.new()
+            let closed: bool = false
+            while i < n {
+                let c: u8 = input.byte(i)
+                if c == '\\' {
+                    if i + 1u64 >= n {
+                        fail err_query_syntax("trailing escape in quoted phrase at byte $i")
+                    }
+                    let esc = std.text.decode_char(input, i + 1u64)
+                    buf.push_str(input[(i + 1u64)..(i + 1u64 + esc.len)])
+                    i += 1u64 + esc.len
+                } else if c == delim {
+                    closed = true
+                    i += 1u64
+                    break
+                } else {
+                    let ch = std.text.decode_char(input, i)
+                    buf.push_str(input[i..(i + ch.len)])
+                    i += ch.len
+                }
+            }
+            if !closed {
+                fail err_query_syntax("unterminated quoted phrase starting at byte $start_pos")
+            }
+            let phrase_str = try {
+                buf.to_str()?
+            } catch {
+                std.Malformed { at } => fail err_query_syntax("invalid UTF-8 in phrase at $at")
+            }
+            toks.push(QTok { kind: .Phrase(phrase_str), ws_before, pos: start_pos })
+            continue
+        }
+
+        // Word token (supports \-escapes and internal hyphens such as `sci-fi`).
+        let wbuf = std.bytes.Bytes.new()
+        while i < n {
+            let c: u8 = input.byte(i)
+            if is_q_ws(c) || is_q_special(c) {
+                break
+            }
+            if c == '\\' {
+                if i + 1u64 >= n {
+                    fail err_query_syntax("trailing backslash escape at byte $i")
+                }
+                let esc = std.text.decode_char(input, i + 1u64)
+                wbuf.push_str(input[(i + 1u64)..(i + 1u64 + esc.len)])
+                i += 1u64 + esc.len
+            } else {
+                let ch = std.text.decode_char(input, i)
+                wbuf.push_str(input[i..(i + ch.len)])
+                i += ch.len
+            }
+        }
+        let word = try {
+            wbuf.to_str()?
+        } catch {
+            std.Malformed { at } => fail err_query_syntax("invalid UTF-8 in word at $at")
+        }
+        let kind: QTokKind = if word == "AND" {
+            .And
+        } else if word == "OR" {
+            .Or
+        } else if word == "NOT" {
+            .Not
+        } else if word == "TO" {
+            .To
+        } else {
+            .Word(word)
+        }
+        toks.push(QTok { kind, ws_before, pos: start_pos })
+    }
+    toks
+}
+
+// ---------------------------------------------------------------------------
+// Intermediate Parsed User AST (before schema lowering)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum ParsedBound {
+    Unbounded
+    Included(str)
+    Excluded(str)
+}
+
+@derive(Eq, Show)
+priv enum UserAst {
+    All
+    Term { field: Option<str>, text: str }
+    Phrase { field: Option<str>, text: str, slop: u32 }
+    Prefix { field: Option<str>, prefix: str }
+    Fuzzy { field: Option<str>, term: str, distance: u8 }
+    Range { field: Option<str>, lower: ParsedBound, upper: ParsedBound }
+    Boost { inner: Box<UserAst>, factor: f64 }
+    Group { clauses: Vec<UserClause> }
+}
+
+@derive(Eq, Show)
+priv struct UserClause {
+    priv occur: Option<Occur>
+    priv ast: UserAst
+}
+
+priv struct ParserCursor {
+    priv toks: Vec<QTok>
+    priv pos: u64
+}
+
+priv fn ParserCursor.is_eof(c: ParserCursor) -> bool {
+    c.pos >= c.toks.len()
+}
+
+priv fn ParserCursor.peek(c: ParserCursor) -> Option<QTok> {
+    c.toks.get_cloned(c.pos)
+}
+
+priv fn ParserCursor.peek_at(c: ParserCursor, offset: u64) -> Option<QTok> {
+    c.toks.get_cloned(c.pos + offset)
+}
+
+priv fn ParserCursor.next(mut c: ParserCursor) -> Option<QTok> {
+    let t = c.toks.get_cloned(c.pos)
+    if t is .Some(_) {
+        c.pos += 1u64
+    }
+    t
+}
+
+priv fn parse_boost_suffix(mut c: ParserCursor, move ast: UserAst) -> UserAst fails { Error } {
+    if c.peek() is .Some(t) {
+        if t.kind is .Caret && !t.ws_before {
+            let _ = c.next()
+            let .Some(val_tok) = c.next() else {
+                fail err_query_syntax("expected boost number after '^'")
+            }
+            if val_tok.kind is .Minus {
+                fail err_query_syntax("negative boost is not allowed")
+            }
+            let num_str: str = match val_tok.kind {
+                .Word(w) => w,
+                _ => fail err_query_syntax("expected numeric boost factor after '^'"),
+            }
+            let factor: f64 = try {
+                std.num.parse_f64(num_str)?
+            } catch {
+                std.Malformed { .. } => fail err_query_syntax("invalid boost factor: '$num_str'")
+            }
+            if factor.is_nan() || factor.is_infinite() || factor < 0.0 {
+                fail err_query_syntax("boost factor must be finite and non-negative: '$num_str'")
+            }
+            return UserAst.Boost { inner: Box.new(move ast), factor }
+        }
+    }
+    ast
+}
+
+priv fn parse_range_bound_value(mut c: ParserCursor) -> Option<str> fails { Error } {
+    let .Some(tok) = c.next() else {
+        fail err_query_syntax("unexpected end of query inside range expression")
+    }
+    match tok.kind {
+        .Star => .None,
+        .Minus => {
+            let .Some(ntok) = c.next() else {
+                fail err_query_syntax("expected number after '-' in range bound")
+            }
+            match ntok.kind {
+                .Word(w) => {
+                    let s: str = "-"
+                    s.push(w)
+                    .Some(s)
+                }
+                _ => fail err_query_syntax("expected numeric literal after '-' in range bound"),
+            }
+        }
+        .Word(w) => .Some(w),
+        .Phrase(p) => .Some(p),
+        _ => fail err_query_syntax("invalid range bound token"),
+    }
+}
+
+priv fn parse_range_expr(mut c: ParserCursor, move field: Option<str>) -> UserAst fails { Error } {
+    let .Some(open_tok) = c.next() else {
+        fail err_query_syntax("expected '[' or '{' to open range")
+    }
+    let lo_inc: bool = match open_tok.kind {
+        .LBracket => true,
+        .LBrace => false,
+        _ => fail err_query_syntax("expected '[' or '{' to open range"),
+    }
+    let lo_val = parse_range_bound_value(mut c)?
+    let .Some(to_tok) = c.next() else {
+        fail err_query_syntax("expected 'TO' inside range expression")
+    }
+    if !(to_tok.kind is .To) {
+        fail err_query_syntax("expected 'TO' keyword inside range expression")
+    }
+    let hi_val = parse_range_bound_value(mut c)?
+    let .Some(close_tok) = c.next() else {
+        fail err_query_syntax("unterminated range expression (expected ']' or '}')")
+    }
+    let hi_inc: bool = match close_tok.kind {
+        .RBracket => true,
+        .RBrace => false,
+        _ => fail err_query_syntax("expected ']' or '}' to close range expression"),
+    }
+    let lower: ParsedBound = match lo_val {
+        .None => .Unbounded,
+        .Some(v) => if lo_inc { .Included(v) } else { .Excluded(v) },
+    }
+    let upper: ParsedBound = match hi_val {
+        .None => .Unbounded,
+        .Some(v) => if hi_inc { .Included(v) } else { .Excluded(v) },
+    }
+    let node = UserAst.Range { field, lower, upper }
+    parse_boost_suffix(mut c, move node)?
+}
+
+priv fn parse_optional_fuzzy_or_slop(mut c: ParserCursor, default_val: u32) -> Option<u32> fails { Error } {
+    if c.peek() is .Some(t) {
+        if t.kind is .Tilde && !t.ws_before {
+            let _ = c.next()
+            if c.peek() is .Some(nt) {
+                if !nt.ws_before {
+                    if nt.kind is .Word(w) {
+                        let _ = c.next()
+                        let v: u64 = try {
+                            std.num.parse_u64(w)?
+                        } catch {
+                            std.Malformed { .. } | std.Overflow {} =>
+                                fail err_query_syntax("expected non-negative integer after '~', got '$w'")
+                        }
+                        if v > std.u32.MAX.to_u64() {
+                            fail err_query_syntax("value after '~' out of range: '$w'")
+                        }
+                        return .Some(v.to_u32())
+                    }
+                }
+            }
+            return .Some(default_val)
+        }
+    }
+    .None
+}
+
+priv fn apply_field_scope(move ast: UserAst, move field: str) -> UserAst {
+    match move ast {
+        .All => .All,
+        .Term { field: f, text } => .Term { field: if f is .Some(_) { f } else { .Some(field) }, text },
+        .Phrase { field: f, text, slop } => .Phrase { field: if f is .Some(_) { f } else { .Some(field) }, text, slop },
+        .Prefix { field: f, prefix } => .Prefix { field: if f is .Some(_) { f } else { .Some(field) }, prefix },
+        .Fuzzy { field: f, term, distance } => .Fuzzy { field: if f is .Some(_) { f } else { .Some(field) }, term, distance },
+        .Range { field: f, lower, upper } => .Range { field: if f is .Some(_) { f } else { .Some(field) }, lower, upper },
+        .Boost { inner, factor } => .Boost { inner: Box.new(apply_field_scope(inner.get(), move field)), factor },
+        .Group { clauses } => {
+            let scoped: Vec<UserClause> = Vec.with_capacity(clauses.len())
+            for cl in move clauses {
+                scoped.push(UserClause { occur: cl.occur, ast: apply_field_scope(move cl.ast, field.clone()) })
+            }
+            .Group { clauses: scoped }
+        }
+    }
+}
+
+priv fn parse_atom(mut c: ParserCursor, move inherited_field: Option<str>) -> UserAst fails { Error } {
+    let .Some(tok) = c.peek() else {
+        fail err_query_syntax("unexpected end of query")
+    }
+
+    // Check for `field:` prefix when followed by `:`.
+    if tok.kind is .Word(w) {
+        if c.peek_at(1u64) is .Some(t2) {
+            if t2.kind is .Colon {
+                let fname = w.clone()
+                let _ = c.next()
+                let _ = c.next()
+                if c.is_eof() {
+                    fail err_query_syntax("expected term or expression after '$fname:'")
+                }
+                return parse_atom(mut c, .Some(fname))?
+            }
+        }
+    }
+
+    match tok.kind {
+        .LParen => {
+            let _ = c.next()
+            let inner = parse_clause_group(mut c, true)?
+            let .Some(rp) = c.next() else {
+                fail err_query_syntax("missing closing ')'")
+            }
+            if !(rp.kind is .RParen) {
+                fail err_query_syntax("expected closing ')'")
+            }
+            let scoped = match move inherited_field {
+                .Some(f) => apply_field_scope(move inner, move f),
+                .None => inner,
+            }
+            parse_boost_suffix(mut c, move scoped)?
+        }
+        .LBracket | .LBrace => {
+            parse_range_expr(mut c, move inherited_field)?
+        }
+        .Star => {
+            let _ = c.next()
+            let node: UserAst = match move inherited_field {
+                .None => UserAst.All,
+                .Some(f) => UserAst.Prefix { field: .Some(f), prefix: "" },
+            }
+            parse_boost_suffix(mut c, move node)?
+        }
+        .Phrase(text) => {
+            let _ = c.next()
+            let slop: u32 = parse_optional_fuzzy_or_slop(mut c, 0u32)? ?? 0u32
+            let node = UserAst.Phrase { field: move inherited_field, text: text.clone(), slop }
+            parse_boost_suffix(mut c, move node)?
+        }
+        .Minus => {
+            // Negative numeric literal right after `field:` (e.g. `temp:-5`).
+            if inherited_field is .Some(_) {
+                let _ = c.next()
+                let .Some(nt) = c.next() else {
+                    fail err_query_syntax("expected number after '-'")
+                }
+                match nt.kind {
+                    .Word(w) => {
+                        let neg: str = "-"
+                        neg.push(w)
+                        let node = UserAst.Term { field: move inherited_field, text: neg }
+                        return parse_boost_suffix(mut c, move node)?
+                    }
+                    _ => fail err_query_syntax("unexpected token after '-'"),
+                }
+            }
+            fail err_query_syntax("unexpected '-' at byte ${tok.pos}")
+        }
+        .Word(w) => {
+            let word_owned = w.clone()
+            let _ = c.next()
+            // Prefix wildcard `prefix*`
+            if c.peek() is .Some(nt) {
+                if nt.kind is .Star && !nt.ws_before {
+                    let _ = c.next()
+                    let node = UserAst.Prefix { field: move inherited_field, prefix: word_owned }
+                    return parse_boost_suffix(mut c, move node)?
+                }
+            }
+            // Fuzzy term `term~1` / `term~2` / `term~`
+            if parse_optional_fuzzy_or_slop(mut c, 2u32)? is .Some(dist) {
+                if dist > 2u32 {
+                    fail err_query_syntax("fuzzy edit distance must be 0, 1, or 2 (got $dist)")
+                }
+                let node = UserAst.Fuzzy { field: move inherited_field, term: word_owned, distance: dist.to_u8() }
+                return parse_boost_suffix(mut c, move node)?
+            }
+            let node = UserAst.Term { field: move inherited_field, text: word_owned }
+            parse_boost_suffix(mut c, move node)?
+        }
+        _ => fail err_query_syntax("unexpected token at byte ${tok.pos}"),
+    }
+}
+
+priv fn parse_unary(mut c: ParserCursor) -> UserClause fails { Error } {
+    let .Some(tok) = c.peek() else {
+        fail err_query_syntax("unexpected end of query")
+    }
+    match tok.kind {
+        .Plus => {
+            let _ = c.next()
+            let ast = parse_atom(mut c, .None)?
+            UserClause { occur: .Some(.Must), ast }
+        }
+        .Minus | .Not => {
+            let _ = c.next()
+            let ast = parse_atom(mut c, .None)?
+            UserClause { occur: .Some(.MustNot), ast }
+        }
+        _ => {
+            let ast = parse_atom(mut c, .None)?
+            UserClause { occur: .None, ast }
+        }
+    }
+}
+
+/// Parses one `AND`-connected conjunction chain (higher precedence than `OR`).
+priv fn parse_and_chain(mut c: ParserCursor) -> UserClause fails { Error } {
+    let first = parse_unary(mut c)?
+    let has_and: bool = false
+    let members: Vec<UserClause> = []
+
+    while c.peek() is .Some(tok) {
+        if !(tok.kind is .And) {
+            break
+        }
+        let _ = c.next()
+        if !has_and {
+            has_and = true
+            let occ0: Occur = match first.occur {
+                .Some(o) => o,
+                .None => .Must,
+            }
+            members.push(UserClause { occur: .Some(occ0), ast: first.ast.clone() })
+        }
+        let rhs = parse_unary(mut c)?
+        let occ_r: Occur = match rhs.occur {
+            .Some(o) => o,
+            .None => .Must,
+        }
+        members.push(UserClause { occur: .Some(occ_r), ast: rhs.ast })
+    }
+
+    if has_and {
+        UserClause { occur: .None, ast: .Group { clauses: members } }
+    } else {
+        first
+    }
+}
+
+/// Parses a sequence of clauses separated by whitespace or explicit `OR` (lower precedence than `AND`).
+priv fn parse_clause_group(mut c: ParserCursor, stop_on_rparen: bool) -> UserAst fails { Error } {
+    let clauses: Vec<UserClause> = []
+    while c.peek() is .Some(tok) {
+        if stop_on_rparen && tok.kind is .RParen {
+            break
+        }
+        if tok.kind is .RParen {
+            fail err_query_syntax("unexpected ')' at byte ${tok.pos}")
+        }
+        if tok.kind is .Or || tok.kind is .And {
+            fail err_query_syntax("unexpected boolean operator at byte ${tok.pos}")
+        }
+        let item = parse_and_chain(mut c)?
+        // Check if followed by explicit `OR`.
+        if c.peek() is .Some(nt) {
+            if nt.kind is .Or {
+                let or_clauses: Vec<UserClause> = []
+                let occ0: Occur = match item.occur {
+                    .Some(o) => o,
+                    .None => .Should,
+                }
+                or_clauses.push(UserClause { occur: .Some(occ0), ast: item.ast })
+                while c.peek() is .Some(ot) {
+                    if !(ot.kind is .Or) { break }
+                    let _ = c.next()
+                    let rhs = parse_and_chain(mut c)?
+                    let occ_r: Occur = match rhs.occur {
+                        .Some(o) => o,
+                        .None => .Should,
+                    }
+                    or_clauses.push(UserClause { occur: .Some(occ_r), ast: rhs.ast })
+                }
+                clauses.push(UserClause { occur: .None, ast: .Group { clauses: or_clauses } })
+                continue
+            }
+        }
+        clauses.push(move item)
+    }
+
+    if clauses.is_empty() {
+        fail err_query_syntax("empty query or empty parenthesized group")
+    }
+    if clauses.len() == 1u64 && clauses[0u64].occur is .None {
+        return clauses[0u64].ast.clone()
+    }
+    UserAst.Group { clauses }
+}
+
+// ---------------------------------------------------------------------------
+// Schema-aware AST lowering into executable Query
+// ---------------------------------------------------------------------------
+
+priv fn QueryParser.resolve_target_fields(qp: QueryParser, field_name: Option<str>) -> Vec<Field> fails { Error } {
+    match field_name {
+        .Some(name) => [qp.schema.get_field(name)?],
+        .None => {
+            if qp.default_fields.is_empty() {
+                fail Error.new(.NoDefaultField, "no default fields configured and no field specified in query")
+            }
+            qp.default_fields.clone()
+        }
+    }
+}
+
+priv fn QueryParser.maybe_boost_field(qp: QueryParser, field: Field, move q: Query) -> Query {
+    match qp.field_boosts.get_view(field.id) {
+        .Some(b) => if b == 1.0 { q } else { Query.boost(move q, b) },
+        .None => q,
+    }
+}
+
+/// Applies non-splitting normalization filters (`LowerCaser`, `AsciiFolding`) of a field's analyzer
+/// to a single prefix or fuzzy pattern string so PT-BR queries match folded terms.
+priv fn normalize_pattern_for_analyzer(analyzer: TextAnalyzer, raw: str) -> str {
+    let s = raw.clone()
+    for flt in analyzer.filters {
+        match flt {
+            .LowerCaser => { s = std.text.lower(s) }
+            .AsciiFolding => { s = ascii_fold_str(s) }
+            _ => {}
+        }
+    }
+    s
+}
+
+priv fn QueryParser.lower_term_for_field(qp: QueryParser, field: Field, text: str) -> Query fails { Error } {
+    let entry = qp.schema.get_field_entry(field)?
+    if !entry.is_indexed() {
+        fail Error.new(.FieldNotIndexed, "field '${entry.name}' is not indexed")
+    }
+    let fuzzy_cfg: Option<FuzzyConfig> = match qp.field_fuzzy.get_view(field.id) {
+        .Some(cfg) => .Some(cfg),
+        .None => .None,
+    }
+    let base_q: Query = match entry.field_type {
+        .Text(opts) | .String(opts) => {
+            let .Some(tidx) = opts.indexing else {
+                fail Error.new(.FieldNotIndexed, "field '${entry.name}' is not indexed")
+            }
+            let analyzer = qp.tokenizers.get(tidx.tokenizer)?
+            let toks = analyzer.tokenize(text)
+            if toks.is_empty() {
+                Query.empty()
+            } else if toks.len() == 1u64 {
+                let tok_text = toks[0u64].text.clone()
+                match fuzzy_cfg {
+                    .Some(fc) => Query.FuzzyTerm {
+                        field,
+                        term: tok_text,
+                        distance: fc.distance,
+                        transposition_cost_one: fc.transposition_cost_one,
+                        prefix: fc.prefix,
+                    },
+                    .None => Query.term(Term.from_field_text(field, move tok_text)),
+                }
+            } else {
+                let clauses: Vec<BooleanClause> = Vec.with_capacity(toks.len())
+                let occ: Occur = if qp.conjunction_by_default { .Must } else { .Should }
+                for tok in move toks {
+                    let sub: Query = match fuzzy_cfg {
+                        .Some(fc) => Query.FuzzyTerm {
+                            field,
+                            term: tok.text,
+                            distance: fc.distance,
+                            transposition_cost_one: fc.transposition_cost_one,
+                            prefix: fc.prefix,
+                        },
+                        .None => Query.term(Term.from_field_text(field, move tok.text)),
+                    }
+                    clauses.push(BooleanClause { occur: occ, query: move sub })
+                }
+                Query.boolean(move clauses)
+            }
+        }
+        .I64(_) => {
+            let v: i64 = try {
+                std.num.parse_i64(text)?
+            } catch {
+                std.Malformed { .. } | std.Overflow {} =>
+                    fail err_query_type("expected valid i64 for field '${entry.name}', got '$text'")
+            }
+            Query.term(Term.from_field_i64(field, v))
+        }
+        .U64(_) => {
+            let v: u64 = try {
+                std.num.parse_u64(text)?
+            } catch {
+                std.Malformed { .. } | std.Overflow {} =>
+                    fail err_query_type("expected valid u64 for field '${entry.name}', got '$text'")
+            }
+            Query.term(Term.from_field_u64(field, v))
+        }
+        .F64(_) => {
+            let v: f64 = try {
+                std.num.parse_f64(text)?
+            } catch {
+                std.Malformed { .. } =>
+                    fail err_query_type("expected valid f64 for field '${entry.name}', got '$text'")
+            }
+            Query.term(Term.from_field_f64(field, v))
+        }
+        .Bool(_) => {
+            let v: bool = if text == "true" || text == "TRUE" {
+                true
+            } else if text == "false" || text == "FALSE" {
+                false
+            } else {
+                fail err_query_type("expected 'true' or 'false' for field '${entry.name}', got '$text'")
+            }
+            Query.term(Term.from_field_bool(field, v))
+        }
+        .Facet(_) => {
+            let facet = Facet.from_text(text)?
+            Query.facet(field, move facet)
+        }
+    }
+    qp.maybe_boost_field(field, move base_q)
+}
+
+priv fn QueryParser.lower_phrase_for_field(qp: QueryParser, field: Field, text: str, slop: u32) -> Query fails { Error } {
+    let entry = qp.schema.get_field_entry(field)?
+    if !entry.is_indexed() {
+        fail Error.new(.FieldNotIndexed, "field '${entry.name}' is not indexed")
+    }
+    let base_q: Query = match entry.field_type {
+        .Text(opts) | .String(opts) => {
+            let .Some(tidx) = opts.indexing else {
+                fail Error.new(.FieldNotIndexed, "field '${entry.name}' is not indexed")
+            }
+            let analyzer = qp.tokenizers.get(tidx.tokenizer)?
+            let toks = analyzer.tokenize(text)
+            if toks.is_empty() {
+                Query.empty()
+            } else if toks.len() == 1u64 {
+                Query.term(Term.from_field_text(field, toks[0u64].text.clone()))
+            } else {
+                if !entry.has_positions() {
+                    fail Error.new(.FieldNoPositions, "field '${entry.name}' does not have positions indexed")
+                }
+                let pts: Vec<PhraseTerm> = Vec.with_capacity(toks.len())
+                for tok in move toks {
+                    pts.push(PhraseTerm { offset: tok.position, term: move tok.text })
+                }
+                Query.phrase_with_offsets(field, move pts, slop)
+            }
+        }
+        _ => qp.lower_term_for_field(field, text)?,
+    }
+    qp.maybe_boost_field(field, move base_q)
+}
+
+priv fn QueryParser.lower_prefix_for_field(qp: QueryParser, field: Field, prefix: str) -> Query fails { Error } {
+    let entry = qp.schema.get_field_entry(field)?
+    if !entry.is_indexed() {
+        fail Error.new(.FieldNotIndexed, "field '${entry.name}' is not indexed")
+    }
+    let norm_prefix: str = match entry.field_type {
+        .Text(opts) | .String(opts) => match opts.indexing {
+            .Some(tidx) => {
+                let analyzer = qp.tokenizers.get(tidx.tokenizer)?
+                normalize_pattern_for_analyzer(analyzer, prefix)
+            }
+            .None => prefix.clone(),
+        },
+        _ => prefix.clone(),
+    }
+    qp.maybe_boost_field(field, Query.prefix(field, move norm_prefix))
+}
+
+priv fn QueryParser.lower_fuzzy_for_field(
+    qp: QueryParser,
+    field: Field,
+    term: str,
+    distance: u8,
+) -> Query fails { Error } {
+    let entry = qp.schema.get_field_entry(field)?
+    if !entry.is_indexed() {
+        fail Error.new(.FieldNotIndexed, "field '${entry.name}' is not indexed")
+    }
+    let norm_term: str = match entry.field_type {
+        .Text(opts) | .String(opts) => match opts.indexing {
+            .Some(tidx) => {
+                let analyzer = qp.tokenizers.get(tidx.tokenizer)?
+                normalize_pattern_for_analyzer(analyzer, term)
+            }
+            .None => term.clone(),
+        },
+        _ => term.clone(),
+    }
+    qp.maybe_boost_field(field, Query.fuzzy(field, move norm_term, distance, true))
+}
+
+priv fn QueryParser.lower_range_for_field(
+    qp: QueryParser,
+    field: Field,
+    lower: ParsedBound,
+    upper: ParsedBound,
+) -> Query fails { Error } {
+    let entry = qp.schema.get_field_entry(field)?
+    let q: Query = match entry.field_type {
+        .I64(_) => {
+            let lo: I64Bound = match lower {
+                .Unbounded => .Unbounded,
+                .Included(s) => {
+                    let v = try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow {} => fail err_query_type("invalid i64 range lower bound: '$s'") }
+                    .Included(v)
+                }
+                .Excluded(s) => {
+                    let v = try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow {} => fail err_query_type("invalid i64 range lower bound: '$s'") }
+                    .Excluded(v)
+                }
+            }
+            let hi: I64Bound = match upper {
+                .Unbounded => .Unbounded,
+                .Included(s) => {
+                    let v = try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow {} => fail err_query_type("invalid i64 range upper bound: '$s'") }
+                    .Included(v)
+                }
+                .Excluded(s) => {
+                    let v = try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow {} => fail err_query_type("invalid i64 range upper bound: '$s'") }
+                    .Excluded(v)
+                }
+            }
+            Query.range_i64(field, lo, hi)
+        }
+        .U64(_) => {
+            let lo: U64Bound = match lower {
+                .Unbounded => .Unbounded,
+                .Included(s) => {
+                    let v = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow {} => fail err_query_type("invalid u64 range lower bound: '$s'") }
+                    .Included(v)
+                }
+                .Excluded(s) => {
+                    let v = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow {} => fail err_query_type("invalid u64 range lower bound: '$s'") }
+                    .Excluded(v)
+                }
+            }
+            let hi: U64Bound = match upper {
+                .Unbounded => .Unbounded,
+                .Included(s) => {
+                    let v = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow {} => fail err_query_type("invalid u64 range upper bound: '$s'") }
+                    .Included(v)
+                }
+                .Excluded(s) => {
+                    let v = try { std.num.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow {} => fail err_query_type("invalid u64 range upper bound: '$s'") }
+                    .Excluded(v)
+                }
+            }
+            Query.range_u64(field, lo, hi)
+        }
+        .F64(_) => {
+            let lo: F64Bound = match lower {
+                .Unbounded => .Unbounded,
+                .Included(s) => {
+                    let v = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fail err_query_type("invalid f64 range lower bound: '$s'") }
+                    .Included(v)
+                }
+                .Excluded(s) => {
+                    let v = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fail err_query_type("invalid f64 range lower bound: '$s'") }
+                    .Excluded(v)
+                }
+            }
+            let hi: F64Bound = match upper {
+                .Unbounded => .Unbounded,
+                .Included(s) => {
+                    let v = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fail err_query_type("invalid f64 range upper bound: '$s'") }
+                    .Included(v)
+                }
+                .Excluded(s) => {
+                    let v = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fail err_query_type("invalid f64 range upper bound: '$s'") }
+                    .Excluded(v)
+                }
+            }
+            Query.range_f64(field, lo, hi)
+        }
+        .Text(opts) | .String(opts) => {
+            let norm_lo: StrBound = match lower {
+                .Unbounded => .Unbounded,
+                .Included(s) => .Included(match opts.indexing {
+                    .Some(tidx) => normalize_pattern_for_analyzer(qp.tokenizers.get(tidx.tokenizer)?, s),
+                    .None => s.clone(),
+                }),
+                .Excluded(s) => .Excluded(match opts.indexing {
+                    .Some(tidx) => normalize_pattern_for_analyzer(qp.tokenizers.get(tidx.tokenizer)?, s),
+                    .None => s.clone(),
+                }),
+            }
+            let norm_hi: StrBound = match upper {
+                .Unbounded => .Unbounded,
+                .Included(s) => .Included(match opts.indexing {
+                    .Some(tidx) => normalize_pattern_for_analyzer(qp.tokenizers.get(tidx.tokenizer)?, s),
+                    .None => s.clone(),
+                }),
+                .Excluded(s) => .Excluded(match opts.indexing {
+                    .Some(tidx) => normalize_pattern_for_analyzer(qp.tokenizers.get(tidx.tokenizer)?, s),
+                    .None => s.clone(),
+                }),
+            }
+            Query.range_text(field, move norm_lo, move norm_hi)
+        }
+        _ => fail err_query_type("range queries are not supported on field '${entry.name}'"),
+    }
+    qp.maybe_boost_field(field, move q)
+}
+
+priv fn combine_multi_field(move queries: Vec<Query>) -> Query {
+    if queries.is_empty() {
+        return Query.empty()
+    }
+    if queries.len() == 1u64 {
+        return queries[0u64].clone()
+    }
+    let clauses: Vec<BooleanClause> = Vec.with_capacity(queries.len())
+    for q in move queries {
+        clauses.push(BooleanClause { occur: .Should, query: move q })
+    }
+    Query.boolean(move clauses)
+}
+
+priv fn QueryParser.lower_ast(qp: QueryParser, ast: UserAst) -> Query fails { Error } {
+    match ast {
+        .All => Query.all(),
+        .Term { field, text } => {
+            let targets = qp.resolve_target_fields(field)?
+            let qs: Vec<Query> = Vec.with_capacity(targets.len())
+            for f in targets {
+                qs.push(qp.lower_term_for_field(f, text)?)
+            }
+            combine_multi_field(move qs)
+        }
+        .Phrase { field, text, slop } => {
+            let targets = qp.resolve_target_fields(field)?
+            let qs: Vec<Query> = Vec.with_capacity(targets.len())
+            for f in targets {
+                qs.push(qp.lower_phrase_for_field(f, text, slop)?)
+            }
+            combine_multi_field(move qs)
+        }
+        .Prefix { field, prefix } => {
+            let targets = qp.resolve_target_fields(field)?
+            let qs: Vec<Query> = Vec.with_capacity(targets.len())
+            for f in targets {
+                qs.push(qp.lower_prefix_for_field(f, prefix)?)
+            }
+            combine_multi_field(move qs)
+        }
+        .Fuzzy { field, term, distance } => {
+            let targets = qp.resolve_target_fields(field)?
+            let qs: Vec<Query> = Vec.with_capacity(targets.len())
+            for f in targets {
+                qs.push(qp.lower_fuzzy_for_field(f, term, distance)?)
+            }
+            combine_multi_field(move qs)
+        }
+        .Range { field, lower, upper } => {
+            let targets = qp.resolve_target_fields(field)?
+            let qs: Vec<Query> = Vec.with_capacity(targets.len())
+            for f in targets {
+                qs.push(qp.lower_range_for_field(f, lower, upper)?)
+            }
+            combine_multi_field(move qs)
+        }
+        .Boost { inner, factor } => {
+            let q = qp.lower_ast(inner.view())?
+            if factor == 1.0 { q } else { Query.boost(move q, factor) }
+        }
+        .Group { clauses } => {
+            let default_occ: Occur = if qp.conjunction_by_default { .Must } else { .Should }
+            let lowered: Vec<BooleanClause> = Vec.with_capacity(clauses.len())
+            for cl in clauses {
+                let occ: Occur = match cl.occur {
+                    .Some(o) => o,
+                    .None => default_occ,
+                }
+                let q = qp.lower_ast(cl.ast)?
+                lowered.push(BooleanClause { occur: occ, query: move q })
+            }
+            if lowered.len() == 1u64 && !(lowered[0u64].occur is .MustNot) {
+                return lowered[0u64].query.clone()
+            }
+            Query.boolean(move lowered)
+        }
+    }
+}
+
+priv fn is_all_negative_query(q: Query) -> bool {
+    match q {
+        .Boost { query: inner, .. } => is_all_negative_query(inner.view()),
+        .Boolean { clauses, .. } => {
+            if clauses.is_empty() { return false }
+            for cl in clauses {
+                if !(cl.occur is .MustNot) && !is_all_negative_query(cl.query) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Parses a Tantivy query string into an executable [[Query]].
+///
+/// Empty/whitespace-only queries return `Query.empty()`. Queries composed solely of negative
+/// clauses (e.g. `-spam`, `NOT draft`) fail with `ErrorKind.AllButQueryForbidden`.
+pub fn QueryParser.parse_query(qp: QueryParser, query_str: str) -> Query fails { Error } {
+    let toks = lex_query(query_str)?
+    if toks.is_empty() {
+        return Query.empty()
+    }
+    let cursor = ParserCursor { toks, pos: 0u64 }
+    let ast = parse_clause_group(mut cursor, false)?
+    if !cursor.is_eof() {
+        fail err_query_syntax("unexpected trailing tokens in query")
+    }
+    let q = qp.lower_ast(ast)?
+    if is_all_negative_query(q) {
+        fail Error.new(.AllButQueryForbidden, "invalid query: only excluding terms given")
+    }
+    q
+}

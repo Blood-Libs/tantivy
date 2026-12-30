@@ -1,0 +1,123 @@
+/// Tantivy-faithful BM25 scoring (`k1 = 1.2`, `b = 0.75`, IDF, quantized fieldnorm cache, and Explanation).
+namespace tantivy
+
+/// BM25 term-frequency saturation constant (`k1 = 1.2`, matching Tantivy).
+pub const BM25_K1: f64 = 1.2
+
+/// BM25 field-length normalization constant (`b = 0.75`, matching Tantivy).
+pub const BM25_B: f64 = 0.75
+
+/// Computes Tantivy's BM25 IDF: `ln(1 + (N - n + 0.5) / (n + 0.5))`.
+pub fn bm25_idf(doc_freq: u64, doc_count: u64) -> f64 {
+    let eff_count: u64 = if doc_count < doc_freq { doc_freq } else { doc_count }
+    let x: f64 = ((eff_count - doc_freq).to_f64() + 0.5) / (doc_freq.to_f64() + 0.5)
+    (1.0 + x).ln()
+}
+
+priv fn cached_tf_component(fieldnorm: u32, average_fieldnorm: f64) -> f64 {
+    let avg: f64 = if average_fieldnorm <= 0.0 { 1.0 } else { average_fieldnorm }
+    BM25_K1 * (1.0 - BM25_B + BM25_B * fieldnorm.to_f64() / avg)
+}
+
+priv fn compute_tf_cache(average_fieldnorm: f64) -> Vec<f64> {
+    let cache: Vec<f64> = Vec.with_capacity(256u64)
+    for i in 0u64..256u64 {
+        let fnm: u32 = id_to_fieldnorm(i.to_u8())
+        cache.push(cached_tf_component(fnm, average_fieldnorm))
+    }
+    cache
+}
+
+/// Tree-structured score explanation modeled after Tantivy/Lucene `Explanation`.
+@derive(Eq, Show)
+pub struct Explanation {
+    pub value: f64
+    pub description: str
+    pub details: Vec<Explanation>
+}
+
+/// Creates a leaf [[Explanation]].
+pub fn Explanation.new(move description: str, value: f64) -> Explanation {
+    Explanation { value, description, details: [] }
+}
+
+/// Appends a child detail explanation.
+pub fn Explanation.add_detail(mut exp: Explanation, move detail: Explanation) {
+    exp.details.push(move detail)
+}
+
+/// Precomputed BM25 scoring weight with a 256-entry fieldnorm normalization cache.
+pub struct Bm25Weight {
+    pub idf: f64
+    pub weight: f64
+    pub average_fieldnorm: f64
+    priv cache: Vec<f64>
+}
+
+/// Builds a [[Bm25Weight]] for a single term given `(term_doc_freq, total_num_docs, avg_fieldnorm)`.
+pub fn Bm25Weight.for_one_term(
+    term_doc_freq: u64,
+    total_num_docs: u64,
+    average_fieldnorm: f64,
+) -> Bm25Weight {
+    let idf = bm25_idf(term_doc_freq, total_num_docs)
+    Bm25Weight.from_idf(idf, average_fieldnorm)
+}
+
+/// Builds a [[Bm25Weight]] from a pre-summed `idf` (used by `PhraseQuery` across multiple terms).
+pub fn Bm25Weight.from_idf(idf: f64, average_fieldnorm: f64) -> Bm25Weight {
+    let avg: f64 = if average_fieldnorm <= 0.0 { 1.0 } else { average_fieldnorm }
+    let weight: f64 = idf * (1.0 + BM25_K1)
+    Bm25Weight {
+        idf,
+        weight,
+        average_fieldnorm: avg,
+        cache: compute_tf_cache(avg),
+    }
+}
+
+/// Returns a boosted copy of `w` with `weight * boost`.
+pub fn Bm25Weight.boost_by(w: Bm25Weight, boost: f64) -> Bm25Weight {
+    Bm25Weight {
+        idf: w.idf,
+        weight: w.weight * boost,
+        average_fieldnorm: w.average_fieldnorm,
+        cache: w.cache.clone(),
+    }
+}
+
+/// Computes the TF saturation factor `tf / (tf + k1 * (1 - b + b * dl / avgdl))`.
+pub fn Bm25Weight.tf_factor(w: Bm25Weight, fieldnorm_id: u8, term_freq: u32) -> f64 {
+    let tf: f64 = term_freq.to_f64()
+    let norm: f64 = w.cache[fieldnorm_id.to_u64()]
+    let denom: f64 = tf + norm
+    if denom == 0.0 { 0.0 } else { tf / denom }
+}
+
+/// Computes the BM25 score of a document given its quantized `fieldnorm_id` and `term_freq`.
+pub fn Bm25Weight.score(w: Bm25Weight, fieldnorm_id: u8, term_freq: u32) -> f64 {
+    w.weight * w.tf_factor(fieldnorm_id, term_freq)
+}
+
+/// Upper bound of the BM25 score for this weight.
+pub fn Bm25Weight.max_score(w: Bm25Weight) -> f64 {
+    w.score(0u8, 2_013_265_944u32)
+}
+
+/// Produces a detailed [[Explanation]] breaking down `(k1 + 1)`, `idf`, and the TF/fieldnorm factor.
+pub fn Bm25Weight.explain(w: Bm25Weight, fieldnorm_id: u8, term_freq: u32) -> Explanation {
+    let sc = w.score(fieldnorm_id, term_freq)
+    let tf_fac = w.tf_factor(fieldnorm_id, term_freq)
+    let dl = id_to_fieldnorm(fieldnorm_id).to_f64()
+    let tf_exp = Explanation.new("freq / (freq + k1 * (1 - b + b * dl / avgdl))", tf_fac)
+    tf_exp.add_detail(Explanation.new("freq", term_freq.to_f64()))
+    tf_exp.add_detail(Explanation.new("k1", BM25_K1))
+    tf_exp.add_detail(Explanation.new("b", BM25_B))
+    tf_exp.add_detail(Explanation.new("dl", dl))
+    tf_exp.add_detail(Explanation.new("avgdl", w.average_fieldnorm))
+    let root = Explanation.new("BM25 score = (k1 + 1) * idf * tf_factor", sc)
+    root.add_detail(Explanation.new("(k1 + 1)", BM25_K1 + 1.0))
+    root.add_detail(Explanation.new("idf", w.idf))
+    root.add_detail(move tf_exp)
+    root
+}

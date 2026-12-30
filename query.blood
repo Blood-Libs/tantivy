@@ -1,0 +1,651 @@
+/// Query AST (`TermQuery`, `PhraseQuery` with slop, `BooleanQuery`, `RangeQuery`, `PrefixQuery`,
+/// `FuzzyTermQuery`, `AllQuery`, `BoostQuery`, `FacetQuery`), Levenshtein/Damerau-Levenshtein
+/// fuzzy matching, and Tantivy's exact/slop phrase position intersection algorithms.
+namespace tantivy
+
+/// Boolean clause occurrence requirement.
+@derive(Copy, Eq, Hash, Show)
+pub enum Occur {
+    /// Clause must match (contributes to score).
+    Must
+    /// Clause should match (disjunction or score booster when combined with `Must`).
+    Should
+    /// Clause must NOT match (excludes matching documents; contributes 0 to score).
+    MustNot
+}
+
+/// Range bound for `i64` queries.
+@derive(Copy, Eq, Show)
+pub enum I64Bound {
+    Included(i64)
+    Excluded(i64)
+    Unbounded
+}
+
+/// Range bound for `u64` queries.
+@derive(Copy, Eq, Show)
+pub enum U64Bound {
+    Included(u64)
+    Excluded(u64)
+    Unbounded
+}
+
+/// Range bound for `f64` queries.
+@derive(Copy, Eq, Show)
+pub enum F64Bound {
+    Included(f64)
+    Excluded(f64)
+    Unbounded
+}
+
+/// Range bound for lexicographic string/text queries.
+@derive(Eq, Show)
+pub enum StrBound {
+    Included(str)
+    Excluded(str)
+    Unbounded
+}
+
+/// Typed range specification for `RangeQuery`.
+@derive(Eq, Show)
+pub enum RangeSpec {
+    I64 { lower: I64Bound, upper: I64Bound }
+    U64 { lower: U64Bound, upper: U64Bound }
+    F64 { lower: F64Bound, upper: F64Bound }
+    Text { lower: StrBound, upper: StrBound }
+}
+
+/// Tests whether `v` satisfies `[lower, upper]` for `I64Bound`.
+pub fn i64_in_bounds(v: i64, lower: I64Bound, upper: I64Bound) -> bool {
+    let lo_ok: bool = match lower {
+        .Included(a) => v >= a,
+        .Excluded(a) => v > a,
+        .Unbounded => true,
+    }
+    if !lo_ok { return false }
+    match upper {
+        .Included(b) => v <= b,
+        .Excluded(b) => v < b,
+        .Unbounded => true,
+    }
+}
+
+/// Tests whether `v` satisfies `[lower, upper]` for `U64Bound`.
+pub fn u64_in_bounds(v: u64, lower: U64Bound, upper: U64Bound) -> bool {
+    let lo_ok: bool = match lower {
+        .Included(a) => v >= a,
+        .Excluded(a) => v > a,
+        .Unbounded => true,
+    }
+    if !lo_ok { return false }
+    match upper {
+        .Included(b) => v <= b,
+        .Excluded(b) => v < b,
+        .Unbounded => true,
+    }
+}
+
+/// Tests whether `v` satisfies `[lower, upper]` for `F64Bound`.
+pub fn f64_in_bounds(v: f64, lower: F64Bound, upper: F64Bound) -> bool {
+    if v.is_nan() { return false }
+    let lo_ok: bool = match lower {
+        .Included(a) => v >= a,
+        .Excluded(a) => v > a,
+        .Unbounded => true,
+    }
+    if !lo_ok { return false }
+    match upper {
+        .Included(b) => v <= b,
+        .Excluded(b) => v < b,
+        .Unbounded => true,
+    }
+}
+
+/// One term with its relative position offset inside a `PhraseQuery`.
+@derive(Eq, Show)
+pub struct PhraseTerm {
+    pub offset: u32
+    pub term: str
+}
+
+/// One `(occur, query)` child inside a `BooleanQuery`.
+@derive(Eq, Show)
+pub struct BooleanClause {
+    pub occur: Occur
+    pub query: Query
+}
+
+/// Core query AST covering all Tantivy search primitives (pure algebraic enum, zero `dyn`).
+@derive(Eq, Show)
+pub enum Query {
+    /// Matches every live document with constant score `1.0`.
+    All
+    /// Matches zero documents.
+    Empty
+    /// Exact term query scored with BM25.
+    Term { term: Term }
+    /// Ordered phrase query with optional `slop` tolerance, scored with BM25.
+    Phrase { field: Field, terms: Vec<PhraseTerm>, slop: u32 }
+    /// Arbitrary nested boolean combination (`Must`, `Should`, `MustNot`).
+    Boolean { clauses: Vec<BooleanClause>, minimum_number_should_match: u64 }
+    /// Range query over columnar fast fields (`I64`, `U64`, `F64`) or sorted term dictionary (`Text`).
+    Range { field: Field, spec: RangeSpec }
+    /// Prefix query expanding against the sorted term dictionary (`prefix*`).
+    Prefix { field: Field, prefix: str }
+    /// Fuzzy term query using Levenshtein / Damerau-Levenshtein distance (`0..=2`).
+    FuzzyTerm {
+        field: Field
+        term: str
+        distance: u8
+        transposition_cost_one: bool
+        prefix: bool
+    }
+    /// Multiplies inner query's score by `boost`.
+    Boost { query: Box<Query>, boost: f64 }
+    /// Hierarchical facet query matching `facet` and all of its descendants.
+    Facet { field: Field, facet: Facet }
+}
+
+/// Constructs an `AllQuery`.
+pub fn Query.all() -> Query { Query.All }
+
+/// Constructs an `EmptyQuery`.
+pub fn Query.empty() -> Query { Query.Empty }
+
+/// Constructs a `TermQuery`.
+pub fn Query.term(move term: Term) -> Query { Query.Term { term } }
+
+/// Constructs a `PhraseQuery` with contiguous offsets `0, 1, 2, ...` and `slop = 0`.
+pub fn Query.phrase(field: Field, move terms: Vec<str>) -> Query {
+    Query.phrase_with_slop(field, move terms, 0u32)
+}
+
+/// Constructs a `PhraseQuery` with contiguous offsets `0, 1, 2, ...` and explicit `slop`.
+pub fn Query.phrase_with_slop(field: Field, move terms: Vec<str>, slop: u32) -> Query {
+    let pts: Vec<PhraseTerm> = Vec.with_capacity(terms.len())
+    let off: u32 = 0u32
+    for t in move terms {
+        pts.push(PhraseTerm { offset: off, term: move t })
+        off += 1u32
+    }
+    Query.Phrase { field, terms: pts, slop }
+}
+
+/// Constructs a `PhraseQuery` with explicit per-term offsets (e.g. preserving stop-word gaps) and `slop`.
+pub fn Query.phrase_with_offsets(field: Field, move terms: Vec<PhraseTerm>, slop: u32) -> Query {
+    Query.Phrase { field, terms, slop }
+}
+
+/// Constructs a `BooleanQuery` from `clauses`.
+pub fn Query.boolean(move clauses: Vec<BooleanClause>) -> Query {
+    Query.Boolean { clauses, minimum_number_should_match: 0u64 }
+}
+
+/// Constructs a `BooleanQuery` requiring at least `min_should` matching `Should` clauses.
+pub fn Query.boolean_with_min_should(move clauses: Vec<BooleanClause>, min_should: u64) -> Query {
+    Query.Boolean { clauses, minimum_number_should_match: min_should }
+}
+
+/// Constructs an `I64` `RangeQuery`.
+pub fn Query.range_i64(field: Field, lower: I64Bound, upper: I64Bound) -> Query {
+    Query.Range { field, spec: .I64 { lower, upper } }
+}
+
+/// Constructs a `U64` `RangeQuery`.
+pub fn Query.range_u64(field: Field, lower: U64Bound, upper: U64Bound) -> Query {
+    Query.Range { field, spec: .U64 { lower, upper } }
+}
+
+/// Constructs an `F64` `RangeQuery`.
+pub fn Query.range_f64(field: Field, lower: F64Bound, upper: F64Bound) -> Query {
+    Query.Range { field, spec: .F64 { lower, upper } }
+}
+
+/// Constructs a lexicographic text `RangeQuery`.
+pub fn Query.range_text(field: Field, move lower: StrBound, move upper: StrBound) -> Query {
+    Query.Range { field, spec: .Text { lower, upper } }
+}
+
+/// Constructs a `PrefixQuery`.
+pub fn Query.prefix(field: Field, move prefix: str) -> Query {
+    Query.Prefix { field, prefix }
+}
+
+/// Constructs a `FuzzyTermQuery` with Levenshtein/Damerau-Levenshtein `distance` (`0..=2`).
+pub fn Query.fuzzy(field: Field, move term: str, distance: u8, transposition_cost_one: bool) -> Query {
+    Query.FuzzyTerm { field, term, distance, transposition_cost_one, prefix: false }
+}
+
+/// Constructs a prefix `FuzzyTermQuery`.
+pub fn Query.fuzzy_prefix(field: Field, move term: str, distance: u8, transposition_cost_one: bool) -> Query {
+    Query.FuzzyTerm { field, term, distance, transposition_cost_one, prefix: true }
+}
+
+/// Constructs a `BoostQuery` multiplying `inner`'s score by `boost`.
+pub fn Query.boost(move inner: Query, boost: f64) -> Query {
+    Query.Boost { query: Box.new(move inner), boost }
+}
+
+/// Constructs a hierarchical `FacetQuery`.
+pub fn Query.facet(field: Field, move facet: Facet) -> Query {
+    Query.Facet { field, facet }
+}
+
+// ---------------------------------------------------------------------------
+// Unicode-aware Levenshtein & Damerau-Levenshtein (OSA) edit distance
+// ---------------------------------------------------------------------------
+
+priv fn decode_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        out.push(cp)
+        i += d.len
+    }
+    out
+}
+
+/// Computes Levenshtein (or OSA Damerau-Levenshtein when `transpose_cost_one` is true) edit
+/// distance between two UTF-8 strings in Unicode scalar units.
+pub fn levenshtein_distance(a: str, b: str, transpose_cost_one: bool) -> u64 {
+    let ca = decode_codepoints(a)
+    let cb = decode_codepoints(b)
+    edit_distance_codepoints(ca.view_of(), cb.view_of(), transpose_cost_one, false)
+}
+
+priv fn min3_u64(a: u64, b: u64, c: u64) -> u64 {
+    let m = if a < b { a } else { b }
+    if c < m { c } else { m }
+}
+
+priv fn edit_distance_codepoints(
+    a: [u32],
+    b: [u32],
+    transpose_cost_one: bool,
+    prefix_mode: bool,
+) -> u64 {
+    let m: u64 = a.len()
+    let n: u64 = b.len()
+    if m == 0u64 {
+        return if prefix_mode { 0u64 } else { n }
+    }
+    if n == 0u64 {
+        return m
+    }
+    let width: u64 = n + 1u64
+    let prev2: Vec<u64> = Vec.filled(width, 0u64)
+    let prev1: Vec<u64> = Vec.filled(width, 0u64)
+    let curr: Vec<u64> = Vec.filled(width, 0u64)
+    for j in 0u64..width {
+        prev1[j] = j
+    }
+    for i in 1u64..=m {
+        curr[0u64] = i
+        for j in 1u64..=n {
+            let cost: u64 = if a[i - 1u64] == b[j - 1u64] { 0u64 } else { 1u64 }
+            let del_c: u64 = prev1[j] + 1u64
+            let ins_c: u64 = curr[j - 1u64] + 1u64
+            let sub_c: u64 = prev1[j - 1u64] + cost
+            let best: u64 = min3_u64(del_c, ins_c, sub_c)
+            if transpose_cost_one && i > 1u64 && j > 1u64 {
+                if a[i - 1u64] == b[j - 2u64] && a[i - 2u64] == b[j - 1u64] {
+                    let tr_c: u64 = prev2[j - 2u64] + 1u64
+                    if tr_c < best {
+                        best = tr_c
+                    }
+                }
+            }
+            curr[j] = best
+        }
+        // Shift rows: prev2 <- prev1, prev1 <- curr.
+        for j in 0u64..width {
+            prev2[j] = prev1[j]
+            prev1[j] = curr[j]
+        }
+    }
+    if prefix_mode {
+        // Minimum edit distance between `a` and any prefix of `b`.
+        let best: u64 = prev1[0u64]
+        for j in 1u64..width {
+            if prev1[j] < best {
+                best = prev1[j]
+            }
+        }
+        best
+    } else {
+        prev1[n]
+    }
+}
+
+/// Configuration for fuzzy Levenshtein/Damerau-Levenshtein matching.
+@derive(Copy, Eq, Show)
+pub struct FuzzyConfig {
+    pub distance: u8
+    pub transposition_cost_one: bool
+    pub prefix: bool
+}
+
+/// Default fuzzy config (`distance`, `transposition_cost_one: true`, `prefix: false`).
+pub fn FuzzyConfig.new(distance: u8) -> FuzzyConfig {
+    FuzzyConfig { distance, transposition_cost_one: true, prefix: false }
+}
+
+/// Tests whether `candidate` matches `query_term` under `cfg`, with fast length pruning.
+pub fn fuzzy_term_matches(query_term: str, candidate: str, cfg: FuzzyConfig) -> bool {
+    let limit: u64 = cfg.distance.to_u64()
+    if limit == 0u64 {
+        return if cfg.prefix { candidate.starts_with(query_term) } else { candidate == query_term }
+    }
+    let qa = decode_codepoints(query_term)
+    let cb = decode_codepoints(candidate)
+    if !cfg.prefix {
+        let diff: u64 = if qa.len() >= cb.len() { qa.len() - cb.len() } else { cb.len() - qa.len() }
+        if diff > limit {
+            return false
+        }
+    } else {
+        if qa.len() > cb.len() + limit {
+            return false
+        }
+    }
+    edit_distance_codepoints(qa.view_of(), cb.view_of(), cfg.transposition_cost_one, cfg.prefix) <= limit
+}
+
+// ---------------------------------------------------------------------------
+// Tantivy Phrase position intersection (exact, 2-term slop, multi-term carrying slop)
+// ---------------------------------------------------------------------------
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Intersects two sorted position arrays in place into `left` (exact match, `slop == 0`).
+pub fn intersect_positions_exact(mut left: Vec<u32>, right: [u32]) {
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    let count: u64 = 0u64
+    let llen: u64 = left.len()
+    let rlen: u64 = right.len()
+    while li < llen && ri < rlen {
+        let lv: u32 = left[li]
+        let rv: u32 = right[ri]
+        if lv < rv {
+            li += 1u64
+        } else if lv == rv {
+            left[count] = lv
+            count += 1u64
+            li += 1u64
+            ri += 1u64
+        } else {
+            ri += 1u64
+        }
+    }
+    left.truncate(count)
+}
+
+/// Counts exact matches between two sorted position arrays (`slop == 0`).
+pub fn intersection_count_exact(left: [u32], right: [u32]) -> u32 {
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    let count: u32 = 0u32
+    let llen: u64 = left.len()
+    let rlen: u64 = right.len()
+    while li < llen && ri < rlen {
+        let lv: u32 = left[li]
+        let rv: u32 = right[ri]
+        if lv < rv {
+            li += 1u64
+        } else if lv == rv {
+            count += 1u32
+            li += 1u64
+            ri += 1u64
+        } else {
+            ri += 1u64
+        }
+    }
+    count
+}
+
+/// Tantivy's 2-term slop intersection (`|left - right| <= slop`).
+pub fn intersection_count_with_slop(
+    mut left: Vec<u32>,
+    right: [u32],
+    slop: u32,
+    update_left: bool,
+) -> u32 {
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    let count: u64 = 0u64
+    let llen: u64 = left.len()
+    let rlen: u64 = right.len()
+    while li < llen && ri < rlen {
+        let lv: u32 = left[li]
+        let rv: u32 = right[ri]
+        let dist: u32 = abs_diff_u32(lv, rv)
+        if dist <= slop {
+            while li + 1u64 < llen {
+                let next_lv: u32 = left[li + 1u64]
+                if next_lv > rv {
+                    break
+                }
+                li += 1u64
+            }
+            if update_left {
+                left[count] = rv
+            }
+            count += 1u64
+            li += 1u64
+            ri += 1u64
+        } else if lv < rv {
+            li += 1u64
+        } else {
+            ri += 1u64
+        }
+    }
+    if update_left {
+        left.truncate(count)
+    }
+    count.to_u32()
+}
+
+priv fn push_carry_pos(mut new_left: Vec<u32>, mut new_slops: Vec<u32>, slop_val: u32, pos: u32) {
+    let n = new_left.len()
+    if n > 0u64 && new_left[n - 1u64] == pos {
+        if slop_val < new_slops[n - 1u64] {
+            new_slops[n - 1u64] = slop_val
+        }
+    } else {
+        new_left.push(pos)
+        new_slops.push(slop_val)
+    }
+}
+
+/// Tantivy's multi-term carrying-slop intersection (`phrase_scorer.rs`), budgeting cumulative slop across 3+ terms.
+pub fn intersection_count_with_carrying_slop(
+    mut left_positions: Vec<u32>,
+    mut left_slops: Vec<u32>,
+    right_positions: [u32],
+    max_slop: u32,
+    update_left: bool,
+) -> u32 {
+    if left_positions.is_empty() || right_positions.is_empty() {
+        if update_left {
+            left_positions.clear()
+            left_slops.clear()
+        }
+        return 0u32
+    }
+    let pos_buf: Vec<u32> = []
+    let slop_buf: Vec<u32> = []
+    let li: u64 = 0u64
+    let ri: u64 = 0u64
+    let count: u32 = 0u32
+    let llen: u64 = left_positions.len()
+    let rlen: u64 = right_positions.len()
+
+    while li < llen && ri < rlen {
+        let lv: u32 = left_positions[li]
+        let slop_so_far: u32 = if li < left_slops.len() { left_slops[li] } else { 0u32 }
+        let rv: u32 = right_positions[ri]
+        let dist: u32 = slop_so_far + abs_diff_u32(lv, rv)
+        if dist <= max_slop {
+            if lv < rv {
+                let new_slop: u32 = dist
+                if update_left {
+                    push_carry_pos(mut pos_buf, mut slop_buf, new_slop, lv)
+                }
+                let si: u64 = li
+                while si + 1u64 < llen {
+                    let nv: u32 = left_positions[si + 1u64]
+                    if nv > rv { break }
+                    si += 1u64
+                    let s_next: u32 = if si < left_slops.len() { left_slops[si] } else { 0u32 }
+                    new_slop = s_next + abs_diff_u32(nv, rv)
+                    if update_left && new_slop <= max_slop {
+                        push_carry_pos(mut pos_buf, mut slop_buf, new_slop, nv)
+                    }
+                }
+                if update_left {
+                    push_carry_pos(mut pos_buf, mut slop_buf, new_slop, rv)
+                }
+            } else {
+                let new_slop: u32 = dist
+                if update_left {
+                    push_carry_pos(mut pos_buf, mut slop_buf, new_slop, rv)
+                }
+                let si: u64 = ri
+                while si + 1u64 < rlen {
+                    let nv: u32 = right_positions[si + 1u64]
+                    if nv > lv { break }
+                    si += 1u64
+                    new_slop = slop_so_far + abs_diff_u32(nv, lv)
+                    if update_left && new_slop <= max_slop {
+                        push_carry_pos(mut pos_buf, mut slop_buf, new_slop, nv)
+                    }
+                }
+                if update_left {
+                    push_carry_pos(mut pos_buf, mut slop_buf, new_slop, lv)
+                }
+            }
+            count += 1u32
+            li += 1u64
+            ri += 1u64
+        } else if lv < rv {
+            li += 1u64
+        } else {
+            ri += 1u64
+        }
+    }
+
+    if update_left {
+        if li >= llen && ri < rlen {
+            let lv: u32 = left_positions[llen - 1u64]
+            let s_last: u32 = if left_slops.len() > 0u64 { left_slops[left_slops.len() - 1u64] } else { 0u32 }
+            for k in ri..rlen {
+                let rv: u32 = right_positions[k]
+                let ns: u32 = s_last + abs_diff_u32(lv, rv)
+                if ns <= max_slop {
+                    push_carry_pos(mut pos_buf, mut slop_buf, ns, rv)
+                }
+            }
+        } else if ri >= rlen && li < llen {
+            let rv: u32 = right_positions[rlen - 1u64]
+            for k in li..llen {
+                let lv: u32 = left_positions[k]
+                let s_k: u32 = if k < left_slops.len() { left_slops[k] } else { 0u32 }
+                let ns: u32 = s_k + abs_diff_u32(lv, rv)
+                if ns <= max_slop {
+                    push_carry_pos(mut pos_buf, mut slop_buf, ns, lv)
+                }
+            }
+        }
+        left_positions = move pos_buf
+        left_slops = move slop_buf
+    }
+
+    count
+}
+
+/// Computes phrase match frequency for one document given each phrase term's `(offset, positions)`.
+///
+/// Shifts each term's positions by `(max_offset - offset)` and applies Tantivy's exact or
+/// slop/carrying-slop intersection.
+pub fn compute_phrase_frequency(
+    term_offsets: [u32],
+    term_positions: [Vec<u32>],
+    slop: u32,
+) -> u32 {
+    let n: u64 = term_offsets.len()
+    if n == 0u64 || term_positions.len() != n {
+        return 0u32
+    }
+    if n == 1u64 {
+        return term_positions[0u64].len().to_u32()
+    }
+    let max_off: u32 = 0u32
+    for o in term_offsets {
+        if o > max_off { max_off = o }
+    }
+    // Shift first term's positions.
+    let shift0: u32 = max_off - term_offsets[0u64]
+    let left: Vec<u32> = Vec.with_capacity(term_positions[0u64].len())
+    for p in term_positions[0u64] {
+        left.push(p + shift0)
+    }
+    if left.is_empty() {
+        return 0u32
+    }
+    let left_slops: Vec<u32> = []
+    let right_shifted: Vec<u32> = []
+
+    // Intermediate terms 1..(n - 1).
+    let i: u64 = 1u64
+    while i + 1u64 < n {
+        let sh: u32 = max_off - term_offsets[i]
+        right_shifted.clear()
+        for p in term_positions[i] {
+            right_shifted.push(p + sh)
+        }
+        if slop == 0u32 {
+            intersect_positions_exact(mut left, right_shifted.view_of())
+        } else if n > 2u64 {
+            let _ = intersection_count_with_carrying_slop(
+                mut left,
+                mut left_slops,
+                right_shifted.view_of(),
+                slop,
+                true,
+            )
+        } else {
+            let _ = intersection_count_with_slop(mut left, right_shifted.view_of(), slop, true)
+        }
+        if left.is_empty() {
+            return 0u32
+        }
+        i += 1u64
+    }
+
+    // Final term n - 1.
+    let last_idx: u64 = n - 1u64
+    let sh_last: u32 = max_off - term_offsets[last_idx]
+    right_shifted.clear()
+    for p in term_positions[last_idx] {
+        right_shifted.push(p + sh_last)
+    }
+    if slop == 0u32 {
+        intersection_count_exact(left.view_of(), right_shifted.view_of())
+    } else if n > 2u64 {
+        intersection_count_with_carrying_slop(
+            mut left,
+            mut left_slops,
+            right_shifted.view_of(),
+            slop,
+            false,
+        )
+    } else {
+        intersection_count_with_slop(mut left, right_shifted.view_of(), slop, false)
+    }
+}

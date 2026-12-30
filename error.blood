@@ -1,0 +1,65 @@
+/// Structured error types for the `tantivy` search engine.
+namespace tantivy
+
+/// Machine-readable classification of errors raised across schema, indexing, directory, and query APIs.
+@derive(Copy, Eq, Hash, Show)
+pub enum ErrorKind {
+    SchemaError
+    FieldDoesNotExist
+    FieldNotIndexed
+    FieldNoPositions
+    FieldNotFast
+    InvalidFacet
+    UnknownTokenizer
+    QuerySyntaxError
+    QueryTypeError
+    AllButQueryForbidden
+    NoDefaultField
+    InvalidArgument
+    DirectoryNotFound
+    DirectoryAlreadyExists
+    CorruptFormat
+    DocOutOfBounds
+}
+
+/// Rich error value returned by fallible `tantivy` operations.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+/// Constructs an [[Error]] with the given `kind` and human-readable `message`.
+pub fn Error.new(kind: ErrorKind, move message: str) -> Error {
+    Error { kind, message }
+}
+
+/// Convenience constructor for schema errors.
+pub fn err_schema(move message: str) -> Error {
+    Error { kind: .SchemaError, message }
+}
+
+/// Convenience constructor for missing field errors.
+pub fn err_field_not_found(name: str) -> Error {
+    Error { kind: .FieldDoesNotExist, message: "field does not exist: '$name'" }
+}
+
+/// Convenience constructor for invalid argument errors.
+pub fn err_invalid_arg(move message: str) -> Error {
+    Error { kind: .InvalidArgument, message }
+}
+
+/// Convenience constructor for query syntax errors.
+pub fn err_query_syntax(move message: str) -> Error {
+    Error { kind: .QuerySyntaxError, message }
+}
+
+/// Convenience constructor for query type conversion errors.
+pub fn err_query_type(move message: str) -> Error {
+    Error { kind: .QueryTypeError, message }
+}
+
+/// Convenience constructor for corrupt binary format errors.
+pub fn err_corrupt(move message: str) -> Error {
+    Error { kind: .CorruptFormat, message }
+}

@@ -1,0 +1,109 @@
+/// Quantized 1-byte fieldnorm encoding/decoding matching Tantivy and Lucene (`FIELD_NORMS_TABLE`).
+namespace tantivy
+
+/// Exact 256-entry Lucene/Tantivy fieldnorm lookup table mapping `fieldnorm_id: u8` -> `u32`.
+///
+/// Exact for lengths `0..=40`, then logarithmically spaced up to `2_013_265_944`.
+pub const FIELD_NORMS_TABLE: [u32; 256] = [
+    0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32,
+    8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32,
+    16u32, 17u32, 18u32, 19u32, 20u32, 21u32, 22u32, 23u32,
+    24u32, 25u32, 26u32, 27u32, 28u32, 29u32, 30u32, 31u32,
+    32u32, 33u32, 34u32, 35u32, 36u32, 37u32, 38u32, 39u32,
+    40u32, 42u32, 44u32, 46u32, 48u32, 50u32, 52u32, 54u32,
+    56u32, 60u32, 64u32, 68u32, 72u32, 76u32, 80u32, 84u32,
+    88u32, 96u32, 104u32, 112u32, 120u32, 128u32, 136u32, 144u32,
+    152u32, 168u32, 184u32, 200u32, 216u32, 232u32, 248u32, 264u32,
+    280u32, 312u32, 344u32, 376u32, 408u32, 440u32, 472u32, 504u32,
+    536u32, 600u32, 664u32, 728u32, 792u32, 856u32, 920u32, 984u32,
+    1_048u32, 1_176u32, 1_304u32, 1_432u32, 1_560u32, 1_688u32, 1_816u32, 1_944u32,
+    2_072u32, 2_328u32, 2_584u32, 2_840u32, 3_096u32, 3_352u32, 3_608u32, 3_864u32,
+    4_120u32, 4_632u32, 5_144u32, 5_656u32, 6_168u32, 6_680u32, 7_192u32, 7_704u32,
+    8_216u32, 9_240u32, 10_264u32, 11_288u32, 12_312u32, 13_336u32, 14_360u32, 15_384u32,
+    16_408u32, 18_456u32, 20_504u32, 22_552u32, 24_600u32, 26_648u32, 28_696u32, 30_744u32,
+    32_792u32, 36_888u32, 40_984u32, 45_080u32, 49_176u32, 53_272u32, 57_368u32, 61_464u32,
+    65_560u32, 73_752u32, 81_944u32, 90_136u32, 98_328u32, 106_520u32, 114_712u32, 122_904u32,
+    131_096u32, 147_480u32, 163_864u32, 180_248u32, 196_632u32, 213_016u32, 229_400u32, 245_784u32,
+    262_168u32, 294_936u32, 327_704u32, 360_472u32, 393_240u32, 426_008u32, 458_776u32, 491_544u32,
+    524_312u32, 589_848u32, 655_384u32, 720_920u32, 786_456u32, 851_992u32, 917_528u32, 983_064u32,
+    1_048_600u32, 1_179_672u32, 1_310_744u32, 1_441_816u32, 1_572_888u32, 1_703_960u32, 1_835_032u32, 1_966_104u32,
+    2_097_176u32, 2_359_320u32, 2_621_464u32, 2_883_608u32, 3_145_752u32, 3_407_896u32, 3_670_040u32, 3_932_184u32,
+    4_194_328u32, 4_718_616u32, 5_242_904u32, 5_767_192u32, 6_291_480u32, 6_815_768u32, 7_340_056u32, 7_864_344u32,
+    8_388_632u32, 9_437_208u32, 10_485_784u32, 11_534_360u32, 12_582_936u32, 13_631_512u32, 14_680_088u32, 15_728_664u32,
+    16_777_240u32, 18_874_392u32, 20_971_544u32, 23_068_696u32, 25_165_848u32, 27_263_000u32, 29_360_152u32, 31_457_304u32,
+    33_554_456u32, 37_748_760u32, 41_943_064u32, 46_137_368u32, 50_331_672u32, 54_525_976u32, 58_720_280u32, 62_914_584u32,
+    67_108_888u32, 75_497_496u32, 83_886_104u32, 92_274_712u32, 100_663_320u32, 109_051_928u32, 117_440_536u32, 125_829_144u32,
+    134_217_752u32, 150_994_968u32, 167_772_184u32, 184_549_400u32, 201_326_616u32, 218_103_832u32, 234_881_048u32, 251_658_264u32,
+    268_435_480u32, 301_989_912u32, 335_544_344u32, 369_098_776u32, 402_653_208u32, 436_207_640u32, 469_762_072u32, 503_316_504u32,
+    536_870_936u32, 603_979_800u32, 671_088_664u32, 738_197_528u32, 805_306_392u32, 872_415_256u32, 939_524_120u32, 1_006_632_984u32,
+    1_073_741_848u32, 1_207_959_576u32, 1_342_177_304u32, 1_476_395_032u32, 1_610_612_760u32, 1_744_830_488u32, 1_879_048_216u32, 2_013_265_944u32,
+]
+
+/// Decodes a quantized 1-byte `fieldnorm_id` back to its approximate token count.
+pub fn id_to_fieldnorm(id: u8) -> u32 {
+    FIELD_NORMS_TABLE[id.to_u64()]
+}
+
+/// Quantizes a field token count `fieldnorm` into a 1-byte `fieldnorm_id` via binary search
+/// (floor to the largest table entry `<= fieldnorm`, matching Tantivy's `fieldnorm_to_id`).
+pub fn fieldnorm_to_id(fieldnorm: u32) -> u8 {
+    if fieldnorm <= 40u32 {
+        return fieldnorm.to_u8()
+    }
+    let lo: u64 = 40u64
+    let hi: u64 = 256u64
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let v: u32 = FIELD_NORMS_TABLE[mid]
+        if v == fieldnorm {
+            return mid.to_u8()
+        } else if v < fieldnorm {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    (lo - 1u64).to_u8()
+}
+
+/// Per-segment reader for quantized fieldnorms of a single field.
+@derive(Eq)
+pub struct FieldNormReader {
+    priv norms: Vec<u8>
+    priv const_id: u8
+    priv num_docs_count: u32
+}
+
+/// Creates a [[FieldNormReader]] backed by a dense `Vec<u8>` (1 byte per `doc_id`).
+pub fn FieldNormReader.from_bytes(move norms: Vec<u8>) -> FieldNormReader {
+    let n: u32 = norms.len().to_u32()
+    FieldNormReader { norms, const_id: 1u8, num_docs_count: n }
+}
+
+/// Creates a constant [[FieldNormReader]] returning `fieldnorm` for every document (used when fieldnorms are disabled).
+pub fn FieldNormReader.constant(num_docs: u32, fieldnorm: u32) -> FieldNormReader {
+    FieldNormReader {
+        norms: [],
+        const_id: fieldnorm_to_id(fieldnorm),
+        num_docs_count: num_docs,
+    }
+}
+
+/// Number of documents covered by this reader.
+pub fn FieldNormReader.num_docs(r: FieldNormReader) -> u32 {
+    r.num_docs_count
+}
+
+/// Returns the quantized `fieldnorm_id` for `doc_id`.
+pub fn FieldNormReader.fieldnorm_id(r: FieldNormReader, doc_id: u32) -> u8 {
+    if r.norms.is_empty() {
+        return r.const_id
+    }
+    let idx: u64 = doc_id.to_u64()
+    if idx < r.norms.len() { r.norms[idx] } else { 0u8 }
+}
+
+/// Returns the decoded token length for `doc_id`.
+pub fn FieldNormReader.fieldnorm(r: FieldNormReader, doc_id: u32) -> u32 {
+    id_to_fieldnorm(r.fieldnorm_id(doc_id))
+}

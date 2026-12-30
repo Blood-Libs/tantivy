@@ -1,0 +1,1099 @@
+/// Schema definitions, typed field options, hierarchical `Facet`, canonical `Term`, and `Document`.
+namespace tantivy
+
+/// Separator byte used between levels in a binary-encoded [[Facet]] (`\0`), matching Tantivy.
+pub const FACET_SEP_BYTE: u8 = 0u8
+
+/// Binary section tag for serialized [[Schema]].
+priv const TAG_SCHEMA: u8 = 0x50u8
+
+/// Opaque field handle inside a [[Schema]] (0-based dense ordinal).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Field {
+    pub id: u32
+}
+
+/// Constructs a [[Field]] from its raw numeric identifier.
+pub fn Field.from_field_id(id: u32) -> Field {
+    Field { id }
+}
+
+/// Returns the numeric ordinal of `f`.
+pub fn Field.field_id(f: Field) -> u32 {
+    f.id
+}
+
+/// Controls what posting information is recorded for an indexed text field.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum IndexRecordOption {
+    /// Only document IDs (term frequency treated as 1 during scoring).
+    Basic
+    /// Document IDs and term frequencies (enables full BM25 TF scoring).
+    WithFreqs
+    /// Document IDs, term frequencies, and token positions (required for phrase queries).
+    WithFreqsAndPositions
+}
+
+/// Returns `true` if `opt` records term frequencies.
+pub fn IndexRecordOption.has_freq(opt: IndexRecordOption) -> bool {
+    !(opt is .Basic)
+}
+
+/// Returns `true` if `opt` records token positions.
+pub fn IndexRecordOption.has_positions(opt: IndexRecordOption) -> bool {
+    opt is .WithFreqsAndPositions
+}
+
+/// Indexing configuration for `Text` and `String` fields.
+@derive(Eq, Show)
+pub struct TextFieldIndexing {
+    pub tokenizer: str
+    pub index_option: IndexRecordOption
+    pub fieldnorms: bool
+}
+
+/// Default text indexing (`"default"` tokenizer, `WithFreqsAndPositions`, fieldnorms enabled).
+pub fn TextFieldIndexing.default() -> TextFieldIndexing {
+    TextFieldIndexing {
+        tokenizer: "default",
+        index_option: .WithFreqsAndPositions,
+        fieldnorms: true,
+    }
+}
+
+/// Returns a copy with `tokenizer` updated.
+pub fn TextFieldIndexing.set_tokenizer(move opts: TextFieldIndexing, move tokenizer: str) -> TextFieldIndexing {
+    TextFieldIndexing { tokenizer, ..opts }
+}
+
+/// Returns a copy with `index_option` updated.
+pub fn TextFieldIndexing.set_index_option(move opts: TextFieldIndexing, index_option: IndexRecordOption) -> TextFieldIndexing {
+    TextFieldIndexing { index_option, ..opts }
+}
+
+/// Returns a copy with `fieldnorms` enabled or disabled.
+pub fn TextFieldIndexing.set_fieldnorms(move opts: TextFieldIndexing, fieldnorms: bool) -> TextFieldIndexing {
+    TextFieldIndexing { fieldnorms, ..opts }
+}
+
+/// Options for `Text` and `String` schema fields.
+@derive(Eq, Show)
+pub struct TextOptions {
+    pub indexing: Option<TextFieldIndexing>
+    pub stored: bool
+    pub fast: bool
+}
+
+/// Empty text options (neither indexed, stored, nor fast).
+pub fn TextOptions.default() -> TextOptions {
+    TextOptions { indexing: .None, stored: false, fast: false }
+}
+
+/// Preset equivalent to Tantivy's `TEXT`: indexed with `"default"` tokenizer and positions.
+pub fn TextOptions.text() -> TextOptions {
+    TextOptions {
+        indexing: .Some(TextFieldIndexing.default()),
+        stored: false,
+        fast: false,
+    }
+}
+
+/// Preset `TEXT | STORED`.
+pub fn TextOptions.text_stored() -> TextOptions {
+    TextOptions.text().set_stored()
+}
+
+/// Preset equivalent to Tantivy's `STRING`: raw (untokenized) indexed field without positions.
+pub fn TextOptions.string() -> TextOptions {
+    TextOptions {
+        indexing: .Some(TextFieldIndexing {
+            tokenizer: "raw",
+            index_option: .Basic,
+            fieldnorms: true,
+        }),
+        stored: false,
+        fast: false,
+    }
+}
+
+/// Preset `STRING | STORED`.
+pub fn TextOptions.string_stored() -> TextOptions {
+    TextOptions.string().set_stored()
+}
+
+/// Preset `STORED` only (not indexed).
+pub fn TextOptions.stored() -> TextOptions {
+    TextOptions { indexing: .None, stored: true, fast: false }
+}
+
+/// Enables document store persistence on this text field.
+pub fn TextOptions.set_stored(move opts: TextOptions) -> TextOptions {
+    TextOptions { stored: true, ..opts }
+}
+
+/// Enables columnar fast-field storage on this text field.
+pub fn TextOptions.set_fast(move opts: TextOptions) -> TextOptions {
+    TextOptions { fast: true, ..opts }
+}
+
+/// Sets explicit indexing options on this text field.
+pub fn TextOptions.set_indexing_options(move opts: TextOptions, move indexing: TextFieldIndexing) -> TextOptions {
+    TextOptions { indexing: .Some(indexing), ..opts }
+}
+
+/// Overrides the tokenizer name on an indexed text field (creating default indexing if absent).
+pub fn TextOptions.set_tokenizer(move opts: TextOptions, move tokenizer: str) -> TextOptions {
+    let idx = match move opts.indexing {
+        .Some(cur) => cur.set_tokenizer(move tokenizer),
+        .None => TextFieldIndexing.default().set_tokenizer(move tokenizer),
+    }
+    TextOptions { indexing: .Some(idx), stored: opts.stored, fast: opts.fast }
+}
+
+/// Enables or disables fieldnorms on an indexed text field.
+pub fn TextOptions.set_fieldnorms(move opts: TextOptions, enabled: bool) -> TextOptions {
+    let idx = match move opts.indexing {
+        .Some(cur) => cur.set_fieldnorms(enabled),
+        .None => TextFieldIndexing.default().set_fieldnorms(enabled),
+    }
+    TextOptions { indexing: .Some(idx), stored: opts.stored, fast: opts.fast }
+}
+
+/// Returns `true` if this text field is indexed.
+pub fn TextOptions.is_indexed(opts: TextOptions) -> bool {
+    opts.indexing is .Some(_)
+}
+
+/// Returns `true` if this text field records token positions.
+pub fn TextOptions.has_positions(opts: TextOptions) -> bool {
+    match opts.indexing {
+        .Some(idx) => idx.index_option.has_positions(),
+        .None => false,
+    }
+}
+
+/// Options for numeric (`I64`, `U64`, `F64`) and `Bool` fields.
+@derive(Copy, Eq, Show)
+pub struct NumericOptions {
+    pub indexed: bool
+    pub stored: bool
+    pub fast: bool
+    pub fieldnorms: bool
+}
+
+/// Empty numeric options.
+pub fn NumericOptions.default() -> NumericOptions {
+    NumericOptions { indexed: false, stored: false, fast: false, fieldnorms: false }
+}
+
+/// Indexed numeric field.
+pub fn NumericOptions.indexed() -> NumericOptions {
+    NumericOptions { indexed: true, stored: false, fast: false, fieldnorms: false }
+}
+
+/// Fast columnar numeric field (enables range queries and fast access).
+pub fn NumericOptions.fast() -> NumericOptions {
+    NumericOptions { indexed: false, stored: false, fast: true, fieldnorms: false }
+}
+
+/// Stored numeric field.
+pub fn NumericOptions.stored() -> NumericOptions {
+    NumericOptions { indexed: false, stored: true, fast: false, fieldnorms: false }
+}
+
+/// Indexed + fast + stored numeric field.
+pub fn NumericOptions.indexed_fast_stored() -> NumericOptions {
+    NumericOptions { indexed: true, stored: true, fast: true, fieldnorms: false }
+}
+
+/// Marks the numeric field as indexed.
+pub fn NumericOptions.set_indexed(opts: NumericOptions) -> NumericOptions {
+    NumericOptions { indexed: true, ..opts }
+}
+
+/// Marks the numeric field as stored.
+pub fn NumericOptions.set_stored(opts: NumericOptions) -> NumericOptions {
+    NumericOptions { stored: true, ..opts }
+}
+
+/// Marks the numeric field as a columnar fast field.
+pub fn NumericOptions.set_fast(opts: NumericOptions) -> NumericOptions {
+    NumericOptions { fast: true, ..opts }
+}
+
+/// Enables or disables fieldnorms on the numeric field.
+pub fn NumericOptions.set_fieldnorms(opts: NumericOptions, fieldnorms: bool) -> NumericOptions {
+    NumericOptions { fieldnorms, ..opts }
+}
+
+/// Options for hierarchical `Facet` fields (always indexed and fast for facet collection).
+@derive(Copy, Eq, Show)
+pub struct FacetOptions {
+    pub stored: bool
+    pub indexed: bool
+    pub fast: bool
+}
+
+/// Default facet options (indexed and fast, not stored).
+pub fn FacetOptions.default() -> FacetOptions {
+    FacetOptions { stored: false, indexed: true, fast: true }
+}
+
+/// Enables stored value retrieval for the facet field.
+pub fn FacetOptions.set_stored(opts: FacetOptions) -> FacetOptions {
+    FacetOptions { stored: true, ..opts }
+}
+
+/// Schema field type descriptor.
+@derive(Eq, Show)
+pub enum FieldType {
+    /// Analyzed full-text field (`TextOptions`).
+    Text(TextOptions)
+    /// Raw string field (exact term, untokenized by default).
+    String(TextOptions)
+    /// Signed 64-bit integer field.
+    I64(NumericOptions)
+    /// Unsigned 64-bit integer field.
+    U64(NumericOptions)
+    /// IEEE-754 64-bit floating-point field.
+    F64(NumericOptions)
+    /// Boolean field.
+    Bool(NumericOptions)
+    /// Hierarchical facet path field (e.g. `/category/books/scifi`).
+    Facet(FacetOptions)
+}
+
+/// One registered field in a [[Schema]].
+@derive(Eq, Show)
+pub struct FieldEntry {
+    pub name: str
+    pub field: Field
+    pub field_type: FieldType
+}
+
+/// Returns `true` if `entry` is indexed in the inverted index.
+pub fn FieldEntry.is_indexed(entry: FieldEntry) -> bool {
+    match entry.field_type {
+        .Text(opts) => opts.is_indexed(),
+        .String(opts) => opts.is_indexed(),
+        .I64(opts) => opts.indexed,
+        .U64(opts) => opts.indexed,
+        .F64(opts) => opts.indexed,
+        .Bool(opts) => opts.indexed,
+        .Facet(opts) => opts.indexed,
+    }
+}
+
+/// Returns `true` if `entry` is persisted in the document store.
+pub fn FieldEntry.is_stored(entry: FieldEntry) -> bool {
+    match entry.field_type {
+        .Text(opts) => opts.stored,
+        .String(opts) => opts.stored,
+        .I64(opts) => opts.stored,
+        .U64(opts) => opts.stored,
+        .F64(opts) => opts.stored,
+        .Bool(opts) => opts.stored,
+        .Facet(opts) => opts.stored,
+    }
+}
+
+/// Returns `true` if `entry` has columnar fast-field storage enabled.
+pub fn FieldEntry.is_fast(entry: FieldEntry) -> bool {
+    match entry.field_type {
+        .Text(opts) => opts.fast,
+        .String(opts) => opts.fast,
+        .I64(opts) => opts.fast,
+        .U64(opts) => opts.fast,
+        .F64(opts) => opts.fast,
+        .Bool(opts) => opts.fast,
+        .Facet(opts) => opts.fast,
+    }
+}
+
+/// Returns `true` if `entry` records token positions.
+pub fn FieldEntry.has_positions(entry: FieldEntry) -> bool {
+    match entry.field_type {
+        .Text(opts) => opts.has_positions(),
+        .String(opts) => opts.has_positions(),
+        _ => false,
+    }
+}
+
+/// Returns `true` if `entry` records quantized fieldnorms.
+pub fn FieldEntry.has_fieldnorms(entry: FieldEntry) -> bool {
+    match entry.field_type {
+        .Text(opts) => match opts.indexing {
+            .Some(idx) => idx.fieldnorms,
+            .None => false,
+        },
+        .String(opts) => match opts.indexing {
+            .Some(idx) => idx.fieldnorms,
+            .None => false,
+        },
+        .I64(opts) => opts.indexed && opts.fieldnorms,
+        .U64(opts) => opts.indexed && opts.fieldnorms,
+        .F64(opts) => opts.indexed && opts.fieldnorms,
+        .Bool(opts) => opts.indexed && opts.fieldnorms,
+        .Facet(_) => false,
+    }
+}
+
+/// Returns the `IndexRecordOption` for `entry` (defaulting to `.Basic` for non-text indexed fields).
+pub fn FieldEntry.index_record_option(entry: FieldEntry) -> Option<IndexRecordOption> {
+    match entry.field_type {
+        .Text(opts) => match opts.indexing {
+            .Some(idx) => .Some(idx.index_option),
+            .None => .None,
+        },
+        .String(opts) => match opts.indexing {
+            .Some(idx) => .Some(idx.index_option),
+            .None => .None,
+        },
+        .I64(opts) => if opts.indexed { .Some(.Basic) } else { .None },
+        .U64(opts) => if opts.indexed { .Some(.Basic) } else { .None },
+        .F64(opts) => if opts.indexed { .Some(.Basic) } else { .None },
+        .Bool(opts) => if opts.indexed { .Some(.Basic) } else { .None },
+        .Facet(opts) => if opts.indexed { .Some(.Basic) } else { .None },
+    }
+}
+
+/// Hierarchical facet path (e.g. `/electronics/computers/laptops`), encoded internally with
+/// `0u8` (`\0`) separators between levels just like Tantivy.
+@derive(Eq, Ord, Hash, Show)
+pub struct Facet {
+    priv encoded: str
+}
+
+/// Returns the root facet `/`.
+pub fn Facet.root() -> Facet {
+    Facet { encoded: "" }
+}
+
+/// Constructs a [[Facet]] directly from its `\0`-separated encoded string.
+pub fn Facet.from_encoded(move encoded: str) -> Facet {
+    Facet { encoded }
+}
+
+/// Parses a human-readable facet path starting with `/`.
+///
+/// A `/` inside a path segment may be escaped with `\/` (and `\` with `\\`).
+pub fn Facet.from_text(path: str) -> Facet fails { Error } {
+    if path.is_empty() || path.byte(0u64) != '/' {
+        fail Error.new(.InvalidFacet, "invalid facet path (must start with '/'): '$path'")
+    }
+    if path.len() == 1u64 {
+        return Facet.root()
+    }
+    let out = std.bytes.Bytes.with_capacity(path.len())
+    let escaped: bool = false
+    let i: u64 = 1u64
+    let n: u64 = path.len()
+    while i < n {
+        let b: u8 = path.byte(i)
+        if escaped {
+            out.push_byte(b)
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '/' {
+            out.push_byte(FACET_SEP_BYTE)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    let encoded = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at } => fail Error.new(.InvalidFacet, "invalid UTF-8 in facet at $at")
+    }
+    Facet { encoded }
+}
+
+/// Builds a [[Facet]] from unescaped hierarchy steps (e.g. `["category", "books"]`).
+pub fn Facet.from_path(steps: Vec<str>) -> Facet {
+    if steps.is_empty() {
+        return Facet.root()
+    }
+    let out = std.bytes.Bytes.new()
+    let first: bool = true
+    for step in steps {
+        if !first {
+            out.push_byte(FACET_SEP_BYTE)
+        }
+        out.push_str(step)
+        first = false
+    }
+    let encoded = out.to_str() ?? ""
+    Facet { encoded }
+}
+
+/// Returns the internal `\0`-separated encoded representation.
+pub fn Facet.encoded_str(f: Facet) -> view str {
+    f.encoded
+}
+
+/// Returns `true` if `f` is the root facet `/`.
+pub fn Facet.is_root(f: Facet) -> bool {
+    f.encoded.is_empty()
+}
+
+/// Number of hierarchy levels (`/` = 0, `/a` = 1, `/a/b` = 2).
+pub fn Facet.depth(f: Facet) -> u64 {
+    if f.encoded.is_empty() {
+        return 0u64
+    }
+    let d: u64 = 1u64
+    let i: u64 = 0u64
+    let n: u64 = f.encoded.len()
+    while i < n {
+        if f.encoded.byte(i) == FACET_SEP_BYTE {
+            d += 1u64
+        }
+        i += 1u64
+    }
+    d
+}
+
+/// Returns `true` iff `other` is a strict descendant of `f` (irreflexive: `/a` is NOT a prefix of `/a`).
+pub fn Facet.is_prefix_of(f: Facet, other: Facet) -> bool {
+    let a = f.encoded.len()
+    let b = other.encoded.len()
+    if b <= a {
+        return false
+    }
+    if a == 0u64 {
+        return true
+    }
+    other.encoded.starts_with(f.encoded) && other.encoded.byte(a) == FACET_SEP_BYTE
+}
+
+/// Returns `true` iff `other` equals `f` or is a strict descendant of `f`.
+pub fn Facet.is_prefix_or_equal(f: Facet, other: Facet) -> bool {
+    f.encoded == other.encoded || f.is_prefix_of(other)
+}
+
+/// If `f` is a strict descendant of `root`, returns the direct child of `root` along the path to `f`.
+///
+/// Example: `Facet("/cat/fic/scifi").child_under(Facet("/cat"))` -> `.Some(Facet("/cat/fic"))`.
+pub fn Facet.child_under(f: Facet, root: Facet) -> Option<Facet> {
+    if !root.is_prefix_of(f) {
+        return .None
+    }
+    let start: u64 = if root.is_root() { 0u64 } else { root.encoded.len() + 1u64 }
+    let n: u64 = f.encoded.len()
+    let i: u64 = start
+    while i < n {
+        if f.encoded.byte(i) == FACET_SEP_BYTE {
+            return .Some(Facet { encoded: f.encoded[0u64..i].clone() })
+        }
+        i += 1u64
+    }
+    .Some(f.clone())
+}
+
+/// Splits `f` into its unescaped path segments (root `/` returns empty `Vec`).
+pub fn Facet.to_path(f: Facet) -> Vec<str> {
+    if f.encoded.is_empty() {
+        return []
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let n: u64 = f.encoded.len()
+    let i: u64 = 0u64
+    while i < n {
+        if f.encoded.byte(i) == FACET_SEP_BYTE {
+            out.push(f.encoded[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out.push(f.encoded[start..n].clone())
+    out
+}
+
+/// Formats `f` back into its canonical `/a/b` path representation (escaping `/` as `\/` and `\` as `\\`).
+pub fn Facet.to_path_string(f: Facet) -> str {
+    if f.encoded.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.with_capacity(f.encoded.len() + 8u64)
+    out.push_byte('/')
+    let n: u64 = f.encoded.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = f.encoded.byte(i)
+        if b == FACET_SEP_BYTE {
+            out.push_byte('/')
+        } else if b == '/' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? "/"
+}
+
+/// Encodes a `u64` into an order-preserving 16-byte lowercase hex term key.
+pub fn encode_u64_term_key(v: u64) -> str {
+    let hex: view str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    for _ in 0u64..16u64 {
+        let nib: u64 = (v >> shift) & 0xfu64
+        out.push_byte(hex.byte(nib))
+        if shift >= 4u64 {
+            shift -= 4u64
+        }
+    }
+    out.to_str() ?? "0000000000000000"
+}
+
+/// Encodes a signed `i64` into an order-preserving 16-byte lowercase hex term key.
+pub fn encode_i64_term_key(v: i64) -> str {
+    let ordered: u64 = v.to_u64() ^ 0x8000_0000_0000_0000u64
+    encode_u64_term_key(ordered)
+}
+
+/// Maps an IEEE-754 `f64` to an order-preserving `u64` (`-0.0` canonicalized to `+0.0`).
+pub fn f64_to_sortable_u64(v: f64) -> u64 {
+    let canonical = if v == 0.0 { 0.0 } else { v }
+    let bits: u64 = canonical.to_bits()
+    if (bits & 0x8000_0000_0000_0000u64) != 0u64 {
+        ~bits
+    } else {
+        bits ^ 0x8000_0000_0000_0000u64
+    }
+}
+
+/// Encodes an `f64` into an order-preserving 16-byte lowercase hex term key.
+pub fn encode_f64_term_key(v: f64) -> str {
+    encode_u64_term_key(f64_to_sortable_u64(v))
+}
+
+/// Encodes a `bool` into an order-preserving term key (`"0"` or `"1"`).
+pub fn encode_bool_term_key(v: bool) -> str {
+    if v { "1" } else { "0" }
+}
+
+/// Typed field value stored inside a [[Document]].
+@derive(Eq, Show)
+pub enum Value {
+    Str(str)
+    I64(i64)
+    U64(u64)
+    F64(f64)
+    Bool(bool)
+    Facet(Facet)
+}
+
+/// Encoded `(field, key)` pair identifying an exact entry in the inverted index.
+@derive(Eq, Ord, Hash, Show)
+pub struct Term {
+    pub field: Field
+    pub key: str
+}
+
+/// Creates a [[Term]] for a text or string field.
+pub fn Term.from_field_text(field: Field, move text: str) -> Term {
+    Term { field, key: text }
+}
+
+/// Creates a [[Term]] for an `i64` field.
+pub fn Term.from_field_i64(field: Field, val: i64) -> Term {
+    Term { field, key: encode_i64_term_key(val) }
+}
+
+/// Creates a [[Term]] for a `u64` field.
+pub fn Term.from_field_u64(field: Field, val: u64) -> Term {
+    Term { field, key: encode_u64_term_key(val) }
+}
+
+/// Creates a [[Term]] for an `f64` field.
+pub fn Term.from_field_f64(field: Field, val: f64) -> Term {
+    Term { field, key: encode_f64_term_key(val) }
+}
+
+/// Creates a [[Term]] for a `bool` field.
+pub fn Term.from_field_bool(field: Field, val: bool) -> Term {
+    Term { field, key: encode_bool_term_key(val) }
+}
+
+/// Creates a [[Term]] for a `Facet` field.
+pub fn Term.from_field_facet(field: Field, facet: Facet) -> Term {
+    Term { field, key: facet.encoded_str().to_owned() }
+}
+
+/// One `(field, value)` entry inside a [[Document]].
+@derive(Eq, Show)
+pub struct FieldValue {
+    pub field: Field
+    pub value: Value
+}
+
+/// Multi-valued document passed to `IndexWriter.add_document` and returned by `Searcher.doc`.
+@derive(Eq, Show)
+pub struct Document {
+    pub field_values: Vec<FieldValue>
+}
+
+/// Creates an empty [[Document]].
+pub fn Document.new() -> Document {
+    Document { field_values: [] }
+}
+
+/// Adds a text/string value to `doc`.
+pub fn Document.add_text(mut doc: Document, field: Field, move text: str) {
+    doc.field_values.push(FieldValue { field, value: .Str(text) })
+}
+
+/// Alias for [[Document.add_text]] for raw `String` fields.
+pub fn Document.add_string(mut doc: Document, field: Field, move text: str) {
+    doc.field_values.push(FieldValue { field, value: .Str(text) })
+}
+
+/// Adds an `i64` value to `doc`.
+pub fn Document.add_i64(mut doc: Document, field: Field, val: i64) {
+    doc.field_values.push(FieldValue { field, value: .I64(val) })
+}
+
+/// Adds a `u64` value to `doc`.
+pub fn Document.add_u64(mut doc: Document, field: Field, val: u64) {
+    doc.field_values.push(FieldValue { field, value: .U64(val) })
+}
+
+/// Adds an `f64` value to `doc`.
+pub fn Document.add_f64(mut doc: Document, field: Field, val: f64) {
+    doc.field_values.push(FieldValue { field, value: .F64(val) })
+}
+
+/// Adds a `bool` value to `doc`.
+pub fn Document.add_bool(mut doc: Document, field: Field, val: bool) {
+    doc.field_values.push(FieldValue { field, value: .Bool(val) })
+}
+
+/// Adds a [[Facet]] value to `doc`.
+pub fn Document.add_facet(mut doc: Document, field: Field, move facet: Facet) {
+    doc.field_values.push(FieldValue { field, value: .Facet(facet) })
+}
+
+/// Parses `path` as a [[Facet]] and adds it to `doc`.
+pub fn Document.add_facet_text(mut doc: Document, field: Field, path: str) fails { Error } {
+    let facet = Facet.from_text(path)?
+    doc.field_values.push(FieldValue { field, value: .Facet(facet) })
+}
+
+/// Returns the first value stored for `field`, if any.
+pub fn Document.get_first(doc: Document, field: Field) -> Option<Value> {
+    for fv in doc.field_values {
+        if fv.field == field {
+            return .Some(fv.value.clone())
+        }
+    }
+    .None
+}
+
+/// Returns all values stored for `field`.
+pub fn Document.get_all(doc: Document, field: Field) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for fv in doc.field_values {
+        if fv.field == field {
+            out.push(fv.value.clone())
+        }
+    }
+    out
+}
+
+/// Returns the first string value stored for `field`.
+pub fn Document.get_first_text(doc: Document, field: Field) -> Option<str> {
+    for fv in doc.field_values {
+        if fv.field == field {
+            if fv.value is .Str(s) {
+                return .Some(s.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the first `i64` value stored for `field`.
+pub fn Document.get_first_i64(doc: Document, field: Field) -> Option<i64> {
+    for fv in doc.field_values {
+        if fv.field == field {
+            if fv.value is .I64(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the first `u64` value stored for `field`.
+pub fn Document.get_first_u64(doc: Document, field: Field) -> Option<u64> {
+    for fv in doc.field_values {
+        if fv.field == field {
+            if fv.value is .U64(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the first `f64` value stored for `field`.
+pub fn Document.get_first_f64(doc: Document, field: Field) -> Option<f64> {
+    for fv in doc.field_values {
+        if fv.field == field {
+            if fv.value is .F64(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the first `bool` value stored for `field`.
+pub fn Document.get_first_bool(doc: Document, field: Field) -> Option<bool> {
+    for fv in doc.field_values {
+        if fv.field == field {
+            if fv.value is .Bool(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the first [[Facet]] value stored for `field`.
+pub fn Document.get_first_facet(doc: Document, field: Field) -> Option<Facet> {
+    for fv in doc.field_values {
+        if fv.field == field {
+            if fv.value is .Facet(f) {
+                return .Some(f.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Serializes `doc` into `buf` (deterministic binary representation).
+pub fn Document.encode(doc: Document, mut buf: std.bytes.Bytes) {
+    write_var_u64(mut buf, doc.field_values.len())
+    for fv in doc.field_values {
+        write_var_u32(mut buf, fv.field.id)
+        match fv.value {
+            .Str(s) => {
+                buf.push_byte(0u8)
+                write_str(mut buf, s)
+            }
+            .I64(v) => {
+                buf.push_byte(1u8)
+                write_var_i64(mut buf, v)
+            }
+            .U64(v) => {
+                buf.push_byte(2u8)
+                write_var_u64(mut buf, v)
+            }
+            .F64(v) => {
+                buf.push_byte(3u8)
+                write_f64(mut buf, v)
+            }
+            .Bool(v) => {
+                buf.push_byte(4u8)
+                write_bool(mut buf, v)
+            }
+            .Facet(f) => {
+                buf.push_byte(5u8)
+                write_str(mut buf, f.encoded_str())
+            }
+        }
+    }
+}
+
+/// Deserializes a [[Document]] from `r`.
+pub fn Document.decode(mut r: std.bytes.Reader) -> Document fails { Error } {
+    let count = read_var_u64(mut r)?
+    if count > r.remaining() {
+        fail err_corrupt("document field count exceeds payload")
+    }
+    let fvs: Vec<FieldValue> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let fid = read_var_u32(mut r)?
+        let tag = read_u8(mut r)?
+        let val: Value = match tag {
+            0u8 => Value.Str(read_str(mut r)?),
+            1u8 => Value.I64(read_var_i64(mut r)?),
+            2u8 => Value.U64(read_var_u64(mut r)?),
+            3u8 => Value.F64(read_f64(mut r)?),
+            4u8 => Value.Bool(read_bool(mut r)?),
+            5u8 => Value.Facet(Facet.from_encoded(read_str(mut r)?)),
+            _ => fail err_corrupt("unknown value tag in stored document: $tag"),
+        }
+        fvs.push(FieldValue { field: Field { id: fid }, value: val })
+    }
+    Document { field_values: fvs }
+}
+
+/// Immutable index schema describing every field and its indexing/storage/fast options.
+pub struct Schema {
+    priv entries: Vec<FieldEntry>
+    priv name_to_id: std.SecureMap<str, u32>
+}
+
+impl std.Eq for Schema {
+    fn eq(a: Self, b: Self) -> bool {
+        a.entries == b.entries
+    }
+}
+
+/// Builder for constructing a [[Schema]].
+pub struct SchemaBuilder {
+    priv entries: Vec<FieldEntry>
+    priv name_to_id: std.SecureMap<str, u32>
+}
+
+/// Starts building a new [[Schema]].
+pub fn Schema.builder() -> SchemaBuilder {
+    SchemaBuilder {
+        entries: [],
+        name_to_id: std.SecureMap.with_key<str, u32>(deterministic_sip_key()),
+    }
+}
+
+priv fn SchemaBuilder.add_entry(mut sb: SchemaBuilder, move name: str, move field_type: FieldType) -> Field {
+    let id: u32 = sb.entries.len().to_u32()
+    let field = Field { id }
+    sb.name_to_id.insert(name.clone(), id)
+    sb.entries.push(FieldEntry { name, field, field_type })
+    field
+}
+
+/// Registers an analyzed `Text` field with `opts`.
+pub fn SchemaBuilder.add_text_field(mut sb: SchemaBuilder, move name: str, move opts: TextOptions) -> Field {
+    sb.add_entry(move name, .Text(opts))
+}
+
+/// Registers a raw `String` field with `opts`.
+pub fn SchemaBuilder.add_string_field(mut sb: SchemaBuilder, move name: str, move opts: TextOptions) -> Field {
+    sb.add_entry(move name, .String(opts))
+}
+
+/// Registers a signed `I64` field with `opts`.
+pub fn SchemaBuilder.add_i64_field(mut sb: SchemaBuilder, move name: str, opts: NumericOptions) -> Field {
+    sb.add_entry(move name, .I64(opts))
+}
+
+/// Registers an unsigned `U64` field with `opts`.
+pub fn SchemaBuilder.add_u64_field(mut sb: SchemaBuilder, move name: str, opts: NumericOptions) -> Field {
+    sb.add_entry(move name, .U64(opts))
+}
+
+/// Registers a floating-point `F64` field with `opts`.
+pub fn SchemaBuilder.add_f64_field(mut sb: SchemaBuilder, move name: str, opts: NumericOptions) -> Field {
+    sb.add_entry(move name, .F64(opts))
+}
+
+/// Registers a boolean `Bool` field with `opts`.
+pub fn SchemaBuilder.add_bool_field(mut sb: SchemaBuilder, move name: str, opts: NumericOptions) -> Field {
+    sb.add_entry(move name, .Bool(opts))
+}
+
+/// Registers a hierarchical `Facet` field with `opts`.
+pub fn SchemaBuilder.add_facet_field(mut sb: SchemaBuilder, move name: str, opts: FacetOptions) -> Field {
+    sb.add_entry(move name, .Facet(opts))
+}
+
+/// Finalizes the [[Schema]].
+pub fn SchemaBuilder.build(move sb: SchemaBuilder) -> Schema {
+    Schema { entries: sb.entries, name_to_id: sb.name_to_id }
+}
+
+/// Number of fields in `schema`.
+pub fn Schema.num_fields(schema: Schema) -> u64 {
+    schema.entries.len()
+}
+
+/// Looks up a field handle by `name`, failing with `FieldDoesNotExist` if absent.
+pub fn Schema.get_field(schema: Schema, name: str) -> Field fails { Error } {
+    match schema.name_to_id.get_view(name) {
+        .Some(id) => Field { id: id },
+        .None => fail err_field_not_found(name),
+    }
+}
+
+/// Returns the [[FieldEntry]] for `field`, failing if out of bounds.
+pub fn Schema.get_field_entry(schema: Schema, field: Field) -> FieldEntry fails { Error } {
+    let idx: u64 = field.id.to_u64()
+    match schema.entries.get_cloned(idx) {
+        .Some(e) => e,
+        .None => fail err_schema("field id ${field.id} out of range"),
+    }
+}
+
+/// Borrows the [[FieldEntry]] for `field` without cloning.
+pub fn Schema.get_field_entry_view(schema: Schema, field: Field) -> Option<view FieldEntry> {
+    schema.entries.get_view(field.id.to_u64())
+}
+
+/// Returns the name of `field`.
+pub fn Schema.get_field_name(schema: Schema, field: Field) -> str fails { Error } {
+    let entry = schema.get_field_entry(field)?
+    entry.name
+}
+
+/// Borrows all [[FieldEntry]] definitions in field-id order.
+pub fn Schema.fields(schema: Schema) -> [FieldEntry] {
+    schema.entries.view_of()
+}
+
+priv fn encode_index_record_option(opt: IndexRecordOption) -> u8 {
+    match opt {
+        .Basic => 0u8,
+        .WithFreqs => 1u8,
+        .WithFreqsAndPositions => 2u8,
+    }
+}
+
+priv fn decode_index_record_option(b: u8) -> IndexRecordOption fails { Error } {
+    match b {
+        0u8 => .Basic,
+        1u8 => .WithFreqs,
+        2u8 => .WithFreqsAndPositions,
+        _ => fail err_corrupt("invalid IndexRecordOption tag: $b"),
+    }
+}
+
+priv fn encode_text_options(opts: TextOptions, mut buf: std.bytes.Bytes) {
+    write_bool(mut buf, opts.stored)
+    write_bool(mut buf, opts.fast)
+    match opts.indexing {
+        .None => write_bool(mut buf, false),
+        .Some(idx) => {
+            write_bool(mut buf, true)
+            write_str(mut buf, idx.tokenizer)
+            buf.push_byte(encode_index_record_option(idx.index_option))
+            write_bool(mut buf, idx.fieldnorms)
+        }
+    }
+}
+
+priv fn decode_text_options(mut r: std.bytes.Reader) -> TextOptions fails { Error } {
+    let stored = read_bool(mut r)?
+    let fast = read_bool(mut r)?
+    let has_idx = read_bool(mut r)?
+    let indexing: Option<TextFieldIndexing> = if has_idx {
+        let tokenizer = read_str(mut r)?
+        let opt = decode_index_record_option(read_u8(mut r)?)?
+        let fieldnorms = read_bool(mut r)?
+        .Some(TextFieldIndexing { tokenizer, index_option: opt, fieldnorms })
+    } else {
+        .None
+    }
+    TextOptions { indexing, stored, fast }
+}
+
+priv fn encode_numeric_options(opts: NumericOptions, mut buf: std.bytes.Bytes) {
+    write_bool(mut buf, opts.indexed)
+    write_bool(mut buf, opts.stored)
+    write_bool(mut buf, opts.fast)
+    write_bool(mut buf, opts.fieldnorms)
+}
+
+priv fn decode_numeric_options(mut r: std.bytes.Reader) -> NumericOptions fails { Error } {
+    let indexed = read_bool(mut r)?
+    let stored = read_bool(mut r)?
+    let fast = read_bool(mut r)?
+    let fieldnorms = read_bool(mut r)?
+    NumericOptions { indexed, stored, fast, fieldnorms }
+}
+
+/// Serializes `schema` deterministically into `buf`.
+pub fn Schema.encode(schema: Schema, mut buf: std.bytes.Bytes) {
+    write_header(mut buf, TAG_SCHEMA)
+    write_var_u64(mut buf, schema.entries.len())
+    for entry in schema.entries {
+        write_str(mut buf, entry.name)
+        match entry.field_type {
+            .Text(opts) => {
+                buf.push_byte(0u8)
+                encode_text_options(opts, mut buf)
+            }
+            .String(opts) => {
+                buf.push_byte(1u8)
+                encode_text_options(opts, mut buf)
+            }
+            .I64(opts) => {
+                buf.push_byte(2u8)
+                encode_numeric_options(opts, mut buf)
+            }
+            .U64(opts) => {
+                buf.push_byte(3u8)
+                encode_numeric_options(opts, mut buf)
+            }
+            .F64(opts) => {
+                buf.push_byte(4u8)
+                encode_numeric_options(opts, mut buf)
+            }
+            .Bool(opts) => {
+                buf.push_byte(5u8)
+                encode_numeric_options(opts, mut buf)
+            }
+            .Facet(opts) => {
+                buf.push_byte(6u8)
+                write_bool(mut buf, opts.stored)
+                write_bool(mut buf, opts.indexed)
+                write_bool(mut buf, opts.fast)
+            }
+        }
+    }
+}
+
+/// Deserializes a [[Schema]] from `r`.
+pub fn Schema.decode(mut r: std.bytes.Reader) -> Schema fails { Error } {
+    read_header(mut r, TAG_SCHEMA)?
+    let count = read_var_u64(mut r)?
+    if count > r.remaining() {
+        fail err_corrupt("schema field count exceeds payload")
+    }
+    let sb = Schema.builder()
+    for _ in 0u64..count {
+        let name = read_str(mut r)?
+        let tag = read_u8(mut r)?
+        match tag {
+            0u8 => {
+                let opts = decode_text_options(mut r)?
+                let _ = sb.add_text_field(move name, move opts)
+            }
+            1u8 => {
+                let opts = decode_text_options(mut r)?
+                let _ = sb.add_string_field(move name, move opts)
+            }
+            2u8 => {
+                let opts = decode_numeric_options(mut r)?
+                let _ = sb.add_i64_field(move name, opts)
+            }
+            3u8 => {
+                let opts = decode_numeric_options(mut r)?
+                let _ = sb.add_u64_field(move name, opts)
+            }
+            4u8 => {
+                let opts = decode_numeric_options(mut r)?
+                let _ = sb.add_f64_field(move name, opts)
+            }
+            5u8 => {
+                let opts = decode_numeric_options(mut r)?
+                let _ = sb.add_bool_field(move name, opts)
+            }
+            6u8 => {
+                let stored = read_bool(mut r)?
+                let indexed = read_bool(mut r)?
+                let fast = read_bool(mut r)?
+                let _ = sb.add_facet_field(move name, FacetOptions { stored, indexed, fast })
+            }
+            _ => fail err_corrupt("unknown field type tag in schema: $tag"),
+        }
+    }
+    sb.build()
+}

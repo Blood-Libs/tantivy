@@ -1,0 +1,363 @@
+/// Advanced edge cases, upstream Tantivy `phrase_scorer.rs` unit parity, randomized tape-driven
+/// differential tests (multi-segment + delete + merge + snapshot reload), BM25 mathematical
+/// invariants, custom N-gram search, PT-BR stop-word phrase gaps, and error coverage.
+namespace tantivy
+
+test "Tantivy phrase_scorer.rs exact, 2-term slop, and 3-term carrying-slop unit parity" {
+    // test_intersection
+    let l1: Vec<u32> = [1u32, 5u32, 6u32, 9u32, 10u32, 12u32]
+    let r1: Vec<u32> = [6u32, 8u32, 9u32, 12u32]
+    assert intersection_count_exact(l1.view_of(), r1.view_of()) == 3u32
+    intersect_positions_exact(mut l1, r1.view_of())
+    assert l1 == [6u32, 9u32, 12u32]
+
+    // test_slop
+    let s1: Vec<u32> = [5u32, 7u32, 11u32]
+    let s2: Vec<u32> = [1u32, 5u32, 10u32, 12u32]
+    assert intersection_count_with_slop(mut s1, s2.view_of(), 1u32, true) == 2u32
+    assert s1 == [5u32, 10u32]
+
+    let s3: Vec<u32> = [1u32, 3u32, 5u32]
+    let s4: Vec<u32> = [2u32, 4u32, 6u32]
+    assert intersection_count_with_slop(mut s3, s4.view_of(), 1u32, true) == 3u32
+    assert s3 == [2u32, 4u32, 6u32]
+
+    // test_carry_slop_intersection: [5, 7, 11] with [1, 5, 10, 12] at slop=1 -> count 2
+    let c_left: Vec<u32> = [5u32, 7u32, 11u32]
+    let c_slops: Vec<u32> = [0u32, 0u32, 0u32]
+    let c_right: Vec<u32> = [1u32, 5u32, 10u32, 12u32]
+    let cnt = intersection_count_with_carrying_slop(mut c_left, mut c_slops, c_right.view_of(), 1u32, true)
+    assert cnt == 2u32
+    assert c_left == [5u32, 10u32, 11u32, 12u32]
+    assert c_slops == [0u32, 1u32, 1u32, 1u32]
+}
+
+test "BM25 mathematical monotonicity: TF saturation, IDF rarity, and field length normalization" {
+    let w = Bm25Weight.for_one_term(5u64, 100u64, 20.0)
+    let fnm20 = fieldnorm_to_id(20u32)
+    let s1 = w.score(fnm20, 1u32)
+    let s2 = w.score(fnm20, 2u32)
+    let s9 = w.score(fnm20, 9u32)
+    let s10 = w.score(fnm20, 10u32)
+    // Strictly increasing with diminishing marginal gains (concavity)
+    assert s1 > 0.0 && s2 > s1 && s9 > s2 && s10 > s9
+    assert (s2 - s1) > (s10 - s9)
+
+    // Shorter field strictly outscores longer field at identical TF
+    let s_short = w.score(fieldnorm_to_id(5u32), 2u32)
+    let s_long = w.score(fieldnorm_to_id(80u32), 2u32)
+    assert s_short > s_long
+
+    // Rarer term has strictly higher IDF and score than frequent term
+    let w_rare = Bm25Weight.for_one_term(2u64, 100u64, 20.0)
+    let w_common = Bm25Weight.for_one_term(60u64, 100u64, 20.0)
+    assert w_rare.idf > w_common.idf
+    assert w_rare.score(fnm20, 1u32) > w_common.score(fnm20, 1u32)
+}
+
+test "empty index handles every Query and Collector cleanly without division by zero" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let title = sb.add_text_field("title", TextOptions.text_stored())
+        let score = sb.add_i64_field("score", NumericOptions.indexed_fast_stored())
+        let cat = sb.add_facet_field("cat", FacetOptions.default())
+        let index = Index.create(sb.build())?
+        let s = index.searcher()?
+
+        assert s.num_segments() == 0u64
+        assert s.num_docs() == 0u64
+        assert s.search_count(Query.all())? == 0u64
+        assert s.search_count(Query.empty())? == 0u64
+        assert s.search_count(Query.term(Term.from_field_text(title, "hello")))? == 0u64
+        assert s.search_count(Query.phrase(title, ["hello", "world"]))? == 0u64
+        assert s.search_count(Query.range_i64(score, .Included(0i64), .Included(100i64)))? == 0u64
+        assert s.search_count(Query.prefix(title, "hel"))? == 0u64
+        assert s.search_count(Query.fuzzy(title, "hello", 1u8, true))? == 0u64
+        assert s.search_count(Query.facet(cat, Facet.from_text("/a")?))? == 0u64
+        assert s.search_top_docs(Query.all(), TopDocs.with_limit(5u64))?.is_empty()
+
+        let fc = FacetCollector.for_field(cat)
+        fc.add_facet(Facet.root())
+        assert s.search_facets(Query.all(), fc)?.get(Facet.root()).is_empty()
+    }
+}
+
+test "QueryParser operator precedence (AND binds tighter than OR), escapes, text ranges, and indexed-only numeric range" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let id_f = sb.add_u64_field("id", NumericOptions.stored())
+        let text = sb.add_text_field("text", TextOptions.text_stored())
+        let raw_code = sb.add_string_field("code", TextOptions.string_stored())
+        // Indexed ONLY (not fast) to exercise inverted-index numeric range fallback
+        let rank = sb.add_i64_field("rank", NumericOptions.indexed().set_stored())
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        let d0 = Document.new()
+        d0.add_u64(id_f, 0u64); d0.add_text(text, "alpha delta"); d0.add_string(raw_code, "São Paulo / SP"); d0.add_i64(rank, -10i64)
+        let d1 = Document.new()
+        d1.add_u64(id_f, 1u64); d1.add_text(text, "beta delta"); d1.add_string(raw_code, "Rio de Janeiro"); d1.add_i64(rank, 5i64)
+        let d2 = Document.new()
+        d2.add_u64(id_f, 2u64); d2.add_text(text, "beta gamma"); d2.add_string(raw_code, "Curitiba"); d2.add_i64(rank, 20i64)
+
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.add_document(move d2)?
+        let _ = w.commit()?
+
+        let s = index.searcher()?
+        let qp = QueryParser.for_index(index, [text])
+
+        // `alpha OR beta AND gamma` == `alpha OR (beta AND gamma)` -> d0 and d2 (2 docs)
+        assert s.search_count(qp.parse_query("alpha OR beta AND gamma")?)? == 2u64
+        // `(alpha OR beta) AND gamma` -> d2 only (1 doc)
+        assert s.search_count(qp.parse_query("(alpha OR beta) AND gamma")?)? == 1u64
+
+        // Empty/whitespace query -> EmptyQuery (0 hits)
+        assert s.search_count(qp.parse_query("   \t\n ")?)? == 0u64
+
+        // String field preserves exact case, punctuation, and spaces
+        assert s.search_count(qp.parse_query("code:\"São Paulo / SP\"")?)? == 1u64
+        assert s.search_count(qp.parse_query("code:\"sao paulo\"")?)? == 0u64
+
+        // Text lexicographic range query
+        assert s.search_count(qp.parse_query("text:[alpha TO beta]")?)? == 3u64
+        assert s.search_count(qp.parse_query("text:{alpha TO delta}")?)? == 2u64 // beta (d1, d2)
+
+        // Negative number exact & range on indexed-only i64 field (fallback path)
+        assert s.search_count(qp.parse_query("rank:-10")?)? == 1u64
+        assert s.search_count(qp.parse_query("rank:[-15 TO 5]")?)? == 2u64
+        assert s.search_count(qp.parse_query("rank:{-10 TO 20}")?)? == 1u64
+
+        // Single-quoted phrase & field_fuzzy mode
+        assert s.search_count(qp.parse_query("text:'beta gamma'")?)? == 1u64
+        qp.set_field_fuzzy(text, FuzzyConfig.new(1u8))
+        assert s.search_count(qp.parse_query("gammx")?)? == 1u64
+
+        // NoDefaultField when default_fields is empty
+        let qp_no_def = QueryParser.for_index(index, [])
+        let no_def = try { let _ = qp_no_def.parse_query("alpha")?; false } catch { Error { kind, .. } => kind is .NoDefaultField }
+        assert no_def
+    }
+}
+
+test "custom NgramTokenizer indexing and PT-BR stop-word phrase position gaps" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let ngram_f = sb.add_text_field(
+            "sub",
+            TextOptions.text_stored().set_tokenizer("ngram_3_4"),
+        )
+        let pt_f = sb.add_text_field(
+            "pt",
+            TextOptions.text_stored().set_tokenizer("pt"),
+        )
+        let index = Index.create(sb.build())?
+        let ng_analyzer = TextAnalyzer.ngram(3u64, 4u64, false)?.filter_lower().filter_ascii_folding()
+        index.register_tokenizer("ngram_3_4", move ng_analyzer)
+
+        let w = index.writer()
+        let d0 = Document.new()
+        d0.add_text(ngram_f, "Desenvolvimento")
+        d0.add_text(pt_f, "O gato e o rato correram na praça")
+        let d1 = Document.new()
+        d1.add_text(ngram_f, "Compilador")
+        d1.add_text(pt_f, "gato rato")
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.commit()?
+
+        let s = index.searcher()?
+        // Substring lookup via NgramTokenizer
+        assert s.search_count(Query.term(Term.from_field_text(ngram_f, "volv")))? == 1u64
+        assert s.search_count(Query.term(Term.from_field_text(ngram_f, "comp")))? == 1u64
+        assert s.search_count(Query.term(Term.from_field_text(ngram_f, "xyz")))? == 0u64
+
+        // PT-BR stop-word position gap preservation:
+        // "O gato e o rato" -> gato@1, rato@4 (matches d0, NOT d1 where gato@0, rato@1!)
+        let qp = QueryParser.for_index(index, [pt_f])
+        assert s.search_count(qp.parse_query("\"o gato e o rato\"")?)? == 1u64
+        assert s.search_count(qp.parse_query("\"gato rato\"")?)? == 1u64
+        assert s.search_count(qp.parse_query("praca")?)? == 1u64
+    }
+}
+
+test "directory errors, schema type mismatch, and multi-valued fast numeric fields" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        // Opening non-existent index fails with DirectoryNotFound
+        let not_found = try { let _ = Index.open()?; false } catch { Error { kind, .. } => kind is .DirectoryNotFound }
+        assert not_found
+
+        // Directory write_file duplicate & delete missing errors
+        Directory.write_file("probe.bin", [1u8, 2u8])?
+        let dup_err = try { Directory.write_file("probe.bin", [3u8])?; false } catch { Error { kind, .. } => kind is .DirectoryAlreadyExists }
+        let del_miss = try { Directory.delete_file("missing.bin")?; false } catch { Error { kind, .. } => kind is .DirectoryNotFound }
+        assert dup_err && del_miss
+        Directory.delete_file("probe.bin")?
+
+        let sb = Schema.builder()
+        let title = sb.add_text_field("title", TextOptions.text_stored())
+        let nums = sb.add_i64_field("nums", NumericOptions.fast().set_stored())
+        let index = Index.create(sb.build())?
+        let dup_idx = try { let _ = Index.create(index.schema())?; false } catch { Error { kind, .. } => kind is .DirectoryAlreadyExists }
+        assert dup_idx
+
+        let w = index.writer()
+        // Schema type mismatch rejected cleanly
+        let bad_doc = Document.new()
+        bad_doc.add_i64(title, 42i64)
+        let mismatch = try { let _ = w.add_document(move bad_doc)?; false } catch { Error { kind, .. } => kind is .SchemaError }
+        assert mismatch
+
+        // Multi-valued fast i64 field: doc0 has [5, 50, 500], doc1 has [-5, 10]
+        let d0 = Document.new(); d0.add_text(title, "multi"); d0.add_i64(nums, 5i64); d0.add_i64(nums, 50i64); d0.add_i64(nums, 500i64)
+        let d1 = Document.new(); d1.add_text(title, "pair"); d1.add_i64(nums, -5i64); d1.add_i64(nums, 10i64)
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.commit()?
+        let _ = w.merge_segments()?
+
+        let s = index.searcher()?
+        assert s.search_count(Query.range_i64(nums, .Included(40i64), .Included(60i64)))? == 1u64
+        assert s.search_count(Query.range_i64(nums, .Included(0i64), .Included(10i64)))? == 2u64
+    }
+}
+
+test "tape-driven posting list delta encode/decode property" (_seed: u64, mut t: std.Tape) {
+    let n: u64 = 1u64 + t.pick(12u64)
+    let postings: Vec<Posting> = Vec.with_capacity(n)
+    let doc_id: u32 = t.pick(10u64).to_u32()
+    for _ in 0u64..n {
+        let tf: u32 = 1u32 + t.pick(5u64).to_u32()
+        let positions: Vec<u32> = Vec.with_capacity(tf.to_u64())
+        let pos: u32 = t.pick(8u64).to_u32()
+        for _ in 0u32..tf {
+            positions.push(pos)
+            pos += t.pick(6u64).to_u32() // non-decreasing (may repeat for ngrams)
+        }
+        postings.push(Posting { doc_id, term_freq: tf, positions })
+        doc_id += 1u32 + t.pick(50u64).to_u32()
+    }
+
+    let blob = std.bytes.Bytes.new()
+    let (off, blen) = encode_posting_list(postings.view_of(), .WithFreqsAndPositions, mut blob)
+    let raw = blob.into_vec()
+    let decoded = decode_posting_list(
+        raw.view_of()[off..(off + blen.to_u64())],
+        postings.len().to_u32(),
+        .WithFreqsAndPositions,
+    )?
+    assert decoded == postings
+}
+
+test "tape-driven differential test: random multi-segment commits, deletes, merge, and snapshot reload match oracle" (_seed: u64, mut t: std.Tape) {
+    let vocab: Vec<str> = ["alpha", "beta", "gamma", "delta", "omega"]
+    let facet_paths: Vec<str> = ["/cat/a/x", "/cat/a/y", "/cat/b/z"]
+
+    let num_docs: u64 = 4u64 + t.pick(10u64)
+    let doc_has_alpha: Vec<bool> = []
+    let doc_vals: Vec<i64> = []
+    let doc_deleted: Vec<bool> = []
+    let doc_fidx: Vec<u64> = []
+
+    let snapshot: Vec<u8> = []
+    let expected_alive: u64 = 0u64
+    let expected_alpha: u64 = 0u64
+    let expected_range: u64 = 0u64
+    let expected_cat_a: u64 = 0u64
+    let f_text_id: u32 = 0u32
+    let f_val_id: u32 = 0u32
+    let f_cat_id: u32 = 0u32
+
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let f_id = sb.add_u64_field("id", NumericOptions.indexed_fast_stored())
+        let f_text = sb.add_text_field("text", TextOptions.text_stored())
+        let f_val = sb.add_i64_field("val", NumericOptions.indexed_fast_stored())
+        let f_cat = sb.add_facet_field("cat", FacetOptions.default())
+        f_text_id = f_text.id
+        f_val_id = f_val.id
+        f_cat_id = f_cat.id
+
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        for i in 0u64..num_docs {
+            let w0 = t.pick(vocab.len())
+            let w1 = t.pick(vocab.len())
+            let txt: str = vocab[w0].clone()
+            txt.push(" ")
+            txt.push(vocab[w1])
+            let has_a: bool = w0 == 0u64 || w1 == 0u64
+            let v: i64 = (t.pick(40u64)).to_i64() - 10i64 // [-10, 29]
+            let fi: u64 = t.pick(facet_paths.len())
+
+            let d = Document.new()
+            d.add_u64(f_id, i)
+            d.add_text(f_text, move txt)
+            d.add_i64(f_val, v)
+            d.add_facet_text(f_cat, facet_paths[fi])?
+            let _ = w.add_document(move d)?
+
+            doc_has_alpha.push(has_a)
+            doc_vals.push(v)
+            doc_deleted.push(false)
+            doc_fidx.push(fi)
+
+            // Randomly flush segments mid-stream
+            if t.pick(3u64) == 0u64 {
+                let _ = w.commit()?
+            }
+        }
+        let _ = w.commit()?
+
+        // Randomly delete ~30% of documents
+        for i in 0u64..num_docs {
+            if t.pick(3u64) == 0u64 {
+                let _ = w.delete_term(Term.from_field_u64(f_id, i))
+                doc_deleted[i] = true
+            }
+        }
+        let _ = w.commit()?
+
+        // Compute exact oracle expectations
+        for i in 0u64..num_docs {
+            if !doc_deleted[i] {
+                expected_alive += 1u64
+                if doc_has_alpha[i] { expected_alpha += 1u64 }
+                if doc_vals[i] >= 0i64 && doc_vals[i] <= 15i64 { expected_range += 1u64 }
+                if doc_fidx[i] == 0u64 || doc_fidx[i] == 1u64 { expected_cat_a += 1u64 }
+            }
+        }
+
+        // Verify BEFORE merge
+        let s1 = index.searcher()?
+        assert s1.num_docs() == expected_alive
+        assert s1.search_count(Query.term(Term.from_field_text(f_text, "alpha")))? == expected_alpha
+        assert s1.search_count(Query.range_i64(f_val, .Included(0i64), .Included(15i64)))? == expected_range
+        assert s1.search_count(Query.facet(f_cat, Facet.from_text("/cat/a")?))? == expected_cat_a
+
+        // Merge segments and verify AFTER merge
+        let _ = w.merge_segments()?
+        let s2 = index.searcher()?
+        assert s2.num_docs() == expected_alive
+        assert s2.search_count(Query.term(Term.from_field_text(f_text, "alpha")))? == expected_alpha
+        assert s2.search_count(Query.range_i64(f_val, .Included(0i64), .Included(15i64)))? == expected_range
+        assert s2.search_count(Query.facet(f_cat, Facet.from_text("/cat/a")?))? == expected_cat_a
+
+        snapshot = export_directory_snapshot()?
+    }
+
+    // Verify AFTER binary reload in fresh RamDirectoryFrom
+    provide { RamDirectoryFrom(snapshot) } {
+        let reloaded = Index.open()?
+        let s3 = reloaded.searcher()?
+        let f_text = Field.from_field_id(f_text_id)
+        let f_val = Field.from_field_id(f_val_id)
+        let f_cat = Field.from_field_id(f_cat_id)
+        assert s3.num_docs() == expected_alive
+        assert s3.search_count(Query.term(Term.from_field_text(f_text, "alpha")))? == expected_alpha
+        assert s3.search_count(Query.range_i64(f_val, .Included(0i64), .Included(15i64)))? == expected_range
+        assert s3.search_count(Query.facet(f_cat, Facet.from_text("/cat/a")?))? == expected_cat_a
+    }
+}

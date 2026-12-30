@@ -1,0 +1,274 @@
+/// Unit tests for Schema, Document, Facet, sortable keys, Tokenizers/Filters (including PT-BR),
+/// binary codec primitives, and BitSet.
+namespace tantivy
+
+priv fn assert_tok(tok: Token, pos: u32, want_text: str, from: u64, to: u64) needs { std.r#test.Asserts } {
+    assert tok.position == pos
+    assert tok.text == want_text
+    assert tok.offset_from == from
+    assert tok.offset_to == to
+}
+
+test "codec varint, zigzag i64, delta u32, strings, and bitset round-trip" {
+    let buf = std.bytes.Bytes.new()
+    write_header(mut buf, 0x77u8)
+    let u64_vals: Vec<u64> = [0u64, 1u64, 127u64, 128u64, 16383u64, 16384u64, std.u32.MAX.to_u64(), std.u64.MAX]
+    for v in u64_vals { write_var_u64(mut buf, v) }
+    let i64_vals: Vec<i64> = [0i64, -1i64, 1i64, -2i64, 2i64, -1000000i64, std.i64.MIN, std.i64.MAX]
+    for v in i64_vals { write_var_i64(mut buf, v) }
+    let deltas: Vec<u32> = [0u32, 3u32, 3u32, 10u32, 1000u32, 500000u32]
+    write_delta_u32s(mut buf, deltas.view_of())
+    write_f64(mut buf, -3.141592653589793)
+    write_bool(mut buf, true)
+    write_bool(mut buf, false)
+    write_str(mut buf, "coração em São Paulo!")
+    let bs = BitSet.with_max_value(130u32)
+    assert bs.insert(0u32)
+    assert !bs.insert(0u32)
+    assert bs.insert(63u32)
+    assert bs.insert(64u32)
+    assert bs.insert(129u32)
+    assert !bs.insert(130u32)
+    assert bs.len() == 4u32
+    bs.encode(mut buf)
+
+    let raw = buf.into_vec()
+    let r = std.bytes.Reader.new(raw.view_of())
+    read_header(mut r, 0x77u8)?
+    for want in u64_vals { assert read_var_u64(mut r)? == want }
+    for want in i64_vals { assert read_var_i64(mut r)? == want }
+    assert read_delta_u32s(mut r)? == deltas
+    assert read_f64(mut r)? == -3.141592653589793
+    assert read_bool(mut r)?
+    assert !read_bool(mut r)?
+    assert read_str(mut r)? == "coração em São Paulo!"
+    let bs2 = BitSet.decode(mut r)?
+    assert bs2 == bs
+    assert bs2.contains(0u32) && bs2.contains(63u32) && bs2.contains(64u32) && bs2.contains(129u32)
+    assert !bs2.contains(1u32) && !bs2.contains(65u32)
+    assert r.is_empty()
+}
+
+test "codec rejects corrupt header and truncated payloads cleanly" {
+    let bad: Vec<u8> = [0x00u8, 0x01u8, 0x02u8]
+    let r1 = std.bytes.Reader.new(bad.view_of())
+    let failed1 = try { read_header(mut r1, 0x4Du8)?; false } catch { Error { kind, .. } => kind is .CorruptFormat }
+    assert failed1
+
+    let wrong_magic: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 1u8, 0x4Du8]
+    let r2 = std.bytes.Reader.new(wrong_magic.view_of())
+    let failed2 = try { read_header(mut r2, 0x4Du8)?; false } catch { Error { kind, .. } => kind is .CorruptFormat }
+    assert failed2
+}
+
+test "facet parsing, escaping, display, path, and strict prefix semantics (Tantivy parity)" {
+    let root = Facet.root()
+    assert root == Facet.from_text("/")?
+    assert root.is_root()
+    assert root.encoded_str() == ""
+    assert root.to_path_string() == "/"
+    assert root.depth() == 0u64
+
+    let f = Facet.from_path(["top", "a", "firstdoc"])
+    assert f == Facet.from_text("/top/a/firstdoc")?
+    assert f.to_path_string() == "/top/a/firstdoc"
+    assert f.depth() == 3u64
+    assert f.to_path() == ["top", "a", "firstdoc"]
+
+    let escaped = Facet.from_path(["first", "sec/ond", "third"])
+    assert escaped.to_path_string() == "/first/sec\\/ond/third"
+    assert Facet.from_text("/first/sec\\/ond/third")? == escaped
+    assert escaped.to_path() == ["first", "sec/ond", "third"]
+
+    // Strict irreflexive prefix relation
+    let foo = Facet.from_text("/foo")?
+    let foobar = Facet.from_text("/foobar")?
+    let foo_bar = Facet.from_text("/foo/bar")?
+    let foo_bar_baz = Facet.from_text("/foo/bar/baz")?
+    assert root.is_prefix_of(foobar)
+    assert !root.is_prefix_of(root)
+    assert foo.is_prefix_of(foo_bar)
+    assert foo.is_prefix_of(foo_bar_baz)
+    assert !foo.is_prefix_of(foo)
+    assert !foo.is_prefix_of(foobar)
+    assert foo.is_prefix_or_equal(foo)
+    assert foo.is_prefix_or_equal(foo_bar)
+    assert !foo.is_prefix_or_equal(foobar)
+
+    // Direct child extraction
+    assert foo_bar_baz.child_under(root) == .Some(foo.clone())
+    assert foo_bar_baz.child_under(foo) == .Some(foo_bar.clone())
+    assert foo_bar_baz.child_under(foo_bar) == .Some(foo_bar_baz.clone())
+    assert foo.child_under(foo) == .None
+
+    // Invalid facet strings fail with InvalidFacet
+    let bad1 = try { let _ = Facet.from_text("INVALID")?; false } catch { Error { kind, .. } => kind is .InvalidFacet }
+    let bad2 = try { let _ = Facet.from_text("")?; false } catch { Error { kind, .. } => kind is .InvalidFacet }
+    assert bad1 && bad2
+}
+
+test "sortable numeric term keys preserve exact i64, u64, and f64 total ordering" {
+    let i_vals: Vec<i64> = [std.i64.MIN, -1_000_000i64, -1i64, 0i64, 1i64, 42i64, std.i64.MAX]
+    let i: u64 = 0u64
+    while i + 1u64 < i_vals.len() {
+        let ka = encode_i64_term_key(i_vals[i])
+        let kb = encode_i64_term_key(i_vals[i + 1u64])
+        assert std.text.cmp(ka, kb) is .Less
+        i += 1u64
+    }
+
+    let u_vals: Vec<u64> = [0u64, 1u64, 255u64, 65536u64, std.u64.MAX]
+    let j: u64 = 0u64
+    while j + 1u64 < u_vals.len() {
+        let ka = encode_u64_term_key(u_vals[j])
+        let kb = encode_u64_term_key(u_vals[j + 1u64])
+        assert std.text.cmp(ka, kb) is .Less
+        j += 1u64
+    }
+
+    let f_vals: Vec<f64> = [std.f64.NEG_INFINITY, -1000.5, -0.001, 0.0, 0.001, 3.14, 1000.5, std.f64.INFINITY]
+    let k: u64 = 0u64
+    while k + 1u64 < f_vals.len() {
+        let ka = encode_f64_term_key(f_vals[k])
+        let kb = encode_f64_term_key(f_vals[k + 1u64])
+        assert std.text.cmp(ka, kb) is .Less
+        k += 1u64
+    }
+    assert encode_f64_term_key(-0.0) == encode_f64_term_key(0.0)
+}
+
+test "schema and document round-trip with all field types" {
+    let sb = Schema.builder()
+    let f_title = sb.add_text_field("title", TextOptions.text_stored().set_tokenizer("pt_ascii"))
+    let f_sku = sb.add_string_field("sku", TextOptions.string_stored().set_fast())
+    let f_temp = sb.add_i64_field("temp", NumericOptions.indexed_fast_stored())
+    let f_views = sb.add_u64_field("views", NumericOptions.indexed_fast_stored())
+    let f_price = sb.add_f64_field("price", NumericOptions.indexed_fast_stored())
+    let f_active = sb.add_bool_field("active", NumericOptions.indexed_fast_stored())
+    let f_cat = sb.add_facet_field("category", FacetOptions.default().set_stored())
+    let schema = sb.build()
+
+    assert schema.num_fields() == 7u64
+    assert schema.get_field("title")? == f_title
+    assert schema.get_field("category")? == f_cat
+    let missing = try { let _ = schema.get_field("nope")?; false } catch { Error { kind, .. } => kind is .FieldDoesNotExist }
+    assert missing
+
+    let sbuf = std.bytes.Bytes.new()
+    schema.encode(mut sbuf)
+    let sbytes = sbuf.into_vec()
+    let sr = std.bytes.Reader.new(sbytes.view_of())
+    let schema2 = Schema.decode(mut sr)?
+    assert schema2 == schema
+    assert sr.is_empty()
+
+    let doc = Document.new()
+    doc.add_text(f_title, "Café de São Paulo")
+    doc.add_string(f_sku, "SKU-001")
+    doc.add_i64(f_temp, -15i64)
+    doc.add_u64(f_views, 9999u64)
+    doc.add_f64(f_price, 49.90)
+    doc.add_bool(f_active, true)
+    doc.add_facet_text(f_cat, "/bebidas/cafe/especial")?
+
+    let dbuf = std.bytes.Bytes.new()
+    doc.encode(mut dbuf)
+    let dbytes = dbuf.into_vec()
+    let dr = std.bytes.Reader.new(dbytes.view_of())
+    let doc2 = Document.decode(mut dr)?
+    assert doc2 == doc
+    assert doc2.get_first_text(f_title) == .Some("Café de São Paulo")
+    assert doc2.get_first_text(f_sku) == .Some("SKU-001")
+    assert doc2.get_first_i64(f_temp) == .Some(-15i64)
+    assert doc2.get_first_u64(f_views) == .Some(9999u64)
+    assert doc2.get_first_f64(f_price) == .Some(49.90)
+    assert doc2.get_first_bool(f_active) == .Some(true)
+    assert doc2.get_first_facet(f_cat) == .Some(Facet.from_text("/bebidas/cafe/especial")?)
+}
+
+test "SimpleTokenizer, RawTokenizer, and WhitespaceTokenizer offsets and positions" {
+    // Exact Tantivy test: "Hello, happy tax payer!"
+    let simple = TextAnalyzer.simple()
+    let t1 = simple.tokenize("Hello, happy tax payer!")
+    assert t1.len() == 4u64
+    assert_tok(t1[0u64], 0u32, "Hello", 0u64, 5u64)
+    assert_tok(t1[1u64], 1u32, "happy", 7u64, 12u64)
+    assert_tok(t1[2u64], 2u32, "tax", 13u64, 16u64)
+    assert_tok(t1[3u64], 3u32, "payer", 17u64, 22u64)
+
+    // RawTokenizer emits one token for whole text, zero for empty
+    let raw = TextAnalyzer.raw()
+    let r1 = raw.tokenize("Hello, World!")
+    assert r1.len() == 1u64
+    assert_tok(r1[0u64], 0u32, "Hello, World!", 0u64, 13u64)
+    assert raw.tokenize("").is_empty()
+
+    // WhitespaceTokenizer keeps punctuation inside tokens
+    let ws = TextAnalyzer.whitespace()
+    let w1 = ws.tokenize("foo-bar  baz_1\tqux!")
+    assert w1.len() == 3u64
+    assert_tok(w1[0u64], 0u32, "foo-bar", 0u64, 7u64)
+    assert_tok(w1[1u64], 1u32, "baz_1", 9u64, 14u64)
+    assert_tok(w1[2u64], 2u32, "qux!", 15u64, 19u64)
+}
+
+test "LowerCaser, AsciiFoldingFilter (PT-BR), StopWordFilter, and RemoveLongFilter" {
+    let pt_analyzer = TextAnalyzer.simple()
+        .filter_lower()
+        .filter_ascii_folding()
+    let toks = pt_analyzer.tokenize("Ação, Coração & Programação em São Paulo: Café, Avô, Açúcar!")
+    assert toks.len() == 9u64
+    assert toks[0u64].text == "acao"
+    assert toks[1u64].text == "coracao"
+    assert toks[2u64].text == "programacao"
+    assert toks[3u64].text == "em"
+    assert toks[4u64].text == "sao"
+    assert toks[5u64].text == "paulo"
+    assert toks[6u64].text == "cafe"
+    assert toks[7u64].text == "avo"
+    assert toks[8u64].text == "acucar"
+
+    // Verify UTF-8 byte offsets of accented PT-BR tokens are exact
+    // "Ação" = 'A'(1) + 'ç'(2) + 'ã'(2) + 'o'(1) = 6 bytes -> [0, 6)
+    assert toks[0u64].offset_from == 0u64 && toks[0u64].offset_to == 6u64
+    // Ligatures and fullwidth
+    assert ascii_fold_str("Æther œuvre Straße ＡＢＣ") == "AEther oeuvre Strasse ABC"
+
+    // StopWordFilter preserves original positions (Tantivy: "the fox is crafty")
+    let stop_en = TextAnalyzer.simple().filter_lower().filter_stop_words(["the", "is"])
+    let s1 = stop_en.tokenize("the fox is crafty")
+    assert s1.len() == 2u64
+    assert s1[0u64].text == "fox" && s1[0u64].position == 1u32
+    assert s1[1u64].text == "crafty" && s1[1u64].position == 3u32
+
+    // RemoveLongFilter drops tokens with byte len >= limit
+    let rl = TextAnalyzer.simple().filter_lower().filter_remove_long(5u64)
+    let l1 = rl.tokenize("a bb ccc dddd eeeee ffffff")
+    assert l1.len() == 4u64
+    assert l1[0u64].text == "a" && l1[3u64].text == "dddd"
+}
+
+test "NgramTokenizer all-ngrams, prefix-only, non-ASCII UTF-8 offsets, and validation (Tantivy parity)" {
+    let ng = TextAnalyzer.ngram(2u64, 3u64, false)?
+    let toks = ng.tokenize("hello")
+    assert toks.len() == 7u64
+    assert_tok(toks[0u64], 0u32, "he", 0u64, 2u64)
+    assert_tok(toks[1u64], 0u32, "hel", 0u64, 3u64)
+    assert_tok(toks[2u64], 0u32, "el", 1u64, 3u64)
+    assert_tok(toks[3u64], 0u32, "ell", 1u64, 4u64)
+    assert_tok(toks[4u64], 0u32, "ll", 2u64, 4u64)
+    assert_tok(toks[5u64], 0u32, "llo", 2u64, 5u64)
+    assert_tok(toks[6u64], 0u32, "lo", 3u64, 5u64)
+
+    let pref = TextAnalyzer.ngram(2u64, 5u64, true)?
+    let ptoks = pref.tokenize("hεllo")
+    assert ptoks.len() == 4u64
+    assert_tok(ptoks[0u64], 0u32, "hε", 0u64, 3u64)
+    assert_tok(ptoks[1u64], 0u32, "hεl", 0u64, 4u64)
+    assert_tok(ptoks[2u64], 0u32, "hεll", 0u64, 5u64)
+    assert_tok(ptoks[3u64], 0u32, "hεllo", 0u64, 6u64)
+
+    let bad0 = try { let _ = TextAnalyzer.ngram(0u64, 3u64, false)?; false } catch { Error { kind, .. } => kind is .InvalidArgument }
+    let bad_ord = try { let _ = TextAnalyzer.ngram(4u64, 2u64, false)?; false } catch { Error { kind, .. } => kind is .InvalidArgument }
+    assert bad0 && bad_ord
+}

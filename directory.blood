@@ -1,0 +1,221 @@
+/// Storage abstraction (`service Directory`), pure in-memory implementation (`layer RamDirectory`),
+/// and deterministic binary snapshot/reload helpers (`caps: []`, `0 unsafe`, WASM-ready).
+namespace tantivy
+
+/// Binary section tag for a serialized Directory snapshot archive.
+priv const TAG_DIR_SNAPSHOT: u8 = 0x53u8
+
+/// Write-once / atomic-meta storage abstraction inspired by `tantivy::directory::Directory`.
+///
+/// The core search engine depends only on `service Directory` with zero filesystem capabilities
+/// (`caps: []`). Callers can provide `RamDirectory` (in memory), `RamDirectoryFrom` (seeded from
+/// a snapshot), or any custom host-provided storage layer.
+pub service Directory {
+    /// Reads the complete bytes of `path`, or fails with `ErrorKind.DirectoryNotFound`.
+    fn read_file(path: str) -> Vec<u8> fails { Error }
+    /// Writes a new file at `path`, failing with `ErrorKind.DirectoryAlreadyExists` if present.
+    fn write_file(path: str, data: [u8]) fails { Error }
+    /// Atomically creates or replaces `path` (used for `meta.bin` commits).
+    fn atomic_write(path: str, data: [u8]) fails { Error }
+    /// Returns `true` if `path` exists in the directory.
+    fn exists(path: str) -> bool
+    /// Deletes `path`, failing with `ErrorKind.DirectoryNotFound` if absent.
+    fn delete_file(path: str) fails { Error }
+    /// Returns all file paths currently stored, sorted deterministically.
+    fn list_files() -> Vec<str>
+}
+
+priv struct RamDirState {
+    priv files: std.SecureMap<str, Vec<u8>>
+}
+
+priv fn new_ram_dir_state() -> RamDirState {
+    RamDirState {
+        files: std.SecureMap.with_key<str, Vec<u8>>(deterministic_sip_key()),
+    }
+}
+
+priv fn sorted_keys(m: std.SecureMap<str, Vec<u8>>) -> Vec<str> {
+    let keys: Vec<str> = Vec.with_capacity(m.len())
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+/// Pure in-memory `Directory` layer (`caps: []`, `0 unsafe`, WASM-compatible).
+///
+/// Each `provide { RamDirectory } { ... }` creates a fresh isolated directory instance.
+pub layer RamDirectory: Directory {
+    let state: std.sync.Mutex<RamDirState> = std.sync.Mutex.new<RamDirState>(new_ram_dir_state())
+
+    fn read_file(path: str) -> Vec<u8> fails { Error } {
+        let found = state.with { mut st =>
+            match st.files.get_view(path) {
+                .Some(v) => Option<Vec<u8>>.Some(v.to_owned()),
+                .None => Option<Vec<u8>>.None,
+            }
+        }
+        match found {
+            .Some(bytes) => bytes,
+            .None => fail Error.new(.DirectoryNotFound, "file not found in directory: '$path'"),
+        }
+    }
+
+    fn write_file(path: str, data: [u8]) fails { Error } {
+        let existed = state.with { mut st =>
+            if st.files.contains(path) {
+                true
+            } else {
+                st.files.insert(path.clone(), data.to_vec())
+                false
+            }
+        }
+        if existed {
+            fail Error.new(.DirectoryAlreadyExists, "file already exists in directory: '$path'")
+        }
+    }
+
+    fn atomic_write(path: str, data: [u8]) fails { Error } {
+        state.with { mut st =>
+            st.files.insert(path.clone(), data.to_vec())
+        }
+    }
+
+    fn exists(path: str) -> bool {
+        state.with { mut st => st.files.contains(path) }
+    }
+
+    fn delete_file(path: str) fails { Error } {
+        let removed = state.with { mut st =>
+            st.files.remove(path) is .Some(_)
+        }
+        if !removed {
+            fail Error.new(.DirectoryNotFound, "cannot delete missing file: '$path'")
+        }
+    }
+
+    fn list_files() -> Vec<str> {
+        state.with { mut st => sorted_keys(st.files) }
+    }
+}
+
+priv fn mutex_from_snapshot(snapshot: Vec<u8>) -> std.sync.Mutex<RamDirState> fails { Error } {
+    let entries = decode_directory_snapshot(snapshot.view_of())?
+    let init = new_ram_dir_state()
+    for entry in move entries {
+        init.files.insert(move entry.path, move entry.data)
+    }
+    std.sync.Mutex.new<RamDirState>(move init)
+}
+
+/// Deterministic in-memory `Directory` layer initialized from a serialized snapshot byte buffer.
+///
+/// Fails if `snapshot` is malformed or fails header validation.
+pub layer RamDirectoryFrom(snapshot: Vec<u8>): Directory fails { Error } {
+    let state: std.sync.Mutex<RamDirState> = mutex_from_snapshot(snapshot)?
+
+    fn read_file(path: str) -> Vec<u8> fails { Error } {
+        let found = state.with { mut st =>
+            match st.files.get_view(path) {
+                .Some(v) => Option<Vec<u8>>.Some(v.to_owned()),
+                .None => Option<Vec<u8>>.None,
+            }
+        }
+        match found {
+            .Some(bytes) => bytes,
+            .None => fail Error.new(.DirectoryNotFound, "file not found in directory: '$path'"),
+        }
+    }
+
+    fn write_file(path: str, data: [u8]) fails { Error } {
+        let existed = state.with { mut st =>
+            if st.files.contains(path) {
+                true
+            } else {
+                st.files.insert(path.clone(), data.to_vec())
+                false
+            }
+        }
+        if existed {
+            fail Error.new(.DirectoryAlreadyExists, "file already exists in directory: '$path'")
+        }
+    }
+
+    fn atomic_write(path: str, data: [u8]) fails { Error } {
+        state.with { mut st =>
+            st.files.insert(path.clone(), data.to_vec())
+        }
+    }
+
+    fn exists(path: str) -> bool {
+        state.with { mut st => st.files.contains(path) }
+    }
+
+    fn delete_file(path: str) fails { Error } {
+        let removed = state.with { mut st =>
+            st.files.remove(path) is .Some(_)
+        }
+        if !removed {
+            fail Error.new(.DirectoryNotFound, "cannot delete missing file: '$path'")
+        }
+    }
+
+    fn list_files() -> Vec<str> {
+        state.with { mut st => sorted_keys(st.files) }
+    }
+}
+
+/// One file entry inside a serialized [[Directory]] snapshot.
+@derive(Eq)
+pub struct SnapshotEntry {
+    pub path: str
+    pub data: Vec<u8>
+}
+
+/// Exports the entire active [[Directory]] into a deterministic binary byte vector.
+///
+/// Files are sorted lexicographically by path so identical directory states produce
+/// byte-for-byte identical snapshots.
+pub fn export_directory_snapshot() -> Vec<u8> needs { Directory } fails { Error } {
+    let paths = Directory.list_files()
+    paths.sort()
+    let buf = std.bytes.Bytes.new()
+    write_header(mut buf, TAG_DIR_SNAPSHOT)
+    write_var_u64(mut buf, paths.len())
+    for p in paths {
+        let content = Directory.read_file(p)?
+        write_str(mut buf, p)
+        write_bytes(mut buf, content.view_of())
+    }
+    buf.into_vec()
+}
+
+/// Decodes a binary directory snapshot produced by [[export_directory_snapshot]].
+pub fn decode_directory_snapshot(data: [u8]) -> Vec<SnapshotEntry> fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    read_header(mut r, TAG_DIR_SNAPSHOT)?
+    let count = read_var_u64(mut r)?
+    if count > r.remaining() {
+        fail err_corrupt("snapshot file count exceeds payload")
+    }
+    let out: Vec<SnapshotEntry> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let path = read_str(mut r)?
+        let bytes = read_bytes(mut r)?
+        out.push(SnapshotEntry { path, data: bytes })
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in directory snapshot")
+    }
+    out
+}
+
+/// Loads all files from a serialized snapshot into the active [[Directory]] (via `atomic_write`).
+pub fn import_directory_snapshot(data: [u8]) needs { Directory } fails { Error } {
+    let entries = decode_directory_snapshot(data)?
+    for e in move entries {
+        Directory.atomic_write(e.path, e.data.view_of())?
+    }
+}

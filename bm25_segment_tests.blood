@@ -1,0 +1,303 @@
+/// Tests for fieldnorm quantization, exact analytical BM25 ranking (matching Tantivy constants),
+/// multi-segment indexing, tombstone deletion, merge compaction, and binary Directory snapshot/reload.
+namespace tantivy
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+priv fn decode_fieldnorm_formula(b: u8) -> u32 {
+    if b < 24u8 {
+        return b.to_u32()
+    }
+    let rem: u8 = b - 24u8
+    let bits: u32 = (rem & 7u8).to_u32()
+    let shift: u8 = rem >> 3u8
+    let exp_part: u32 = if shift == 0u8 {
+        bits
+    } else {
+        (bits | 8u32) << (shift - 1u8).to_u32()
+    }
+    24u32 + exp_part
+}
+
+test "fieldnorm quantization table matches Tantivy/Lucene exact formula across all 256 IDs" {
+    for i in 0u64..256u64 {
+        let id: u8 = i.to_u8()
+        assert FIELD_NORMS_TABLE[i] == decode_fieldnorm_formula(id)
+        assert id_to_fieldnorm(id) == FIELD_NORMS_TABLE[i]
+    }
+    for v in 0u32..41u32 {
+        assert fieldnorm_to_id(v) == v.to_u8()
+    }
+    assert fieldnorm_to_id(41u32) == 40u8
+    assert fieldnorm_to_id(42u32) == 41u8
+    for i in 43u64..256u64 {
+        let fnm = FIELD_NORMS_TABLE[i]
+        let id = i.to_u8()
+        assert fieldnorm_to_id(fnm) == id
+        assert fieldnorm_to_id(fnm - 1u32) == id - 1u8
+        assert fieldnorm_to_id(fnm + 1u32) == id
+    }
+    assert fieldnorm_to_id(std.u32.MAX) == 255u8
+}
+
+test "BM25 IDF and fieldnorm enabled/disabled scores match Tantivy reference numbers" (_seed: u64, mut _t: std.Tape) {
+    // Tantivy bm25.rs::test_idf
+    let two: f64 = 2.0
+    assert approx_eq(bm25_idf(1u64, 2u64), two.ln(), 1e-12)
+
+    // Tantivy fieldnorm/mod.rs::test_fieldnorm_enabled (Basic indexing: tf=1)
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let opts = TextOptions.default().set_indexing_options(
+            TextFieldIndexing.default().set_index_option(.Basic).set_fieldnorms(true),
+        )
+        let text = sb.add_text_field("text", move opts)
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+        let d0 = Document.new()
+        d0.add_text(text, "hello")
+        let d1 = Document.new()
+        d1.add_text(text, "hello hello hello")
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.commit()?
+
+        let searcher = index.searcher()?
+        let hits = searcher.search_top_docs(
+            Query.term(Term.from_field_text(text, "hello")),
+            TopDocs.with_limit(10u64),
+        )?
+        assert hits.len() == 2u64
+        assert hits[0u64].doc_address == DocAddress.new(0u32, 0u32)
+        assert approx_eq(hits[0u64].score, 0.22920424, 1e-5)
+        assert hits[1u64].doc_address == DocAddress.new(0u32, 1u32)
+        assert approx_eq(hits[1u64].score, 0.15136129, 1e-5)
+    }
+
+    // Tantivy fieldnorm/mod.rs::test_fieldnorm_disabled (constant fieldnorm=1 -> equal scores)
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let opts = TextOptions.default().set_indexing_options(
+            TextFieldIndexing.default().set_index_option(.Basic).set_fieldnorms(false),
+        )
+        let text = sb.add_text_field("text", move opts)
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+        let d0 = Document.new()
+        d0.add_text(text, "hello")
+        let d1 = Document.new()
+        d1.add_text(text, "hello hello hello")
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.commit()?
+
+        let searcher = index.searcher()?
+        let hits = searcher.search_top_docs(
+            Query.term(Term.from_field_text(text, "hello")),
+            TopDocs.with_limit(10u64),
+        )?
+        assert hits.len() == 2u64
+        assert approx_eq(hits[0u64].score, 0.22920424, 1e-5)
+        assert approx_eq(hits[1u64].score, 0.22920424, 1e-5)
+    }
+}
+
+test "BM25 ranking matches exact analytical formula across multi-segment corpus and explain()" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let id_f = sb.add_u64_field("id", NumericOptions.indexed_fast_stored())
+        let body = sb.add_text_field("body", TextOptions.text_stored())
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        // Segment 0: 3 docs
+        // doc0: len 2, tf("rust") = 1
+        // doc1: len 6, tf("rust") = 3
+        // doc2: len 4, tf("rust") = 0
+        let d0 = Document.new(); d0.add_u64(id_f, 0u64); d0.add_text(body, "rust fast")
+        let d1 = Document.new(); d1.add_u64(id_f, 1u64); d1.add_text(body, "rust rust rust search engine code")
+        let d2 = Document.new(); d2.add_u64(id_f, 2u64); d2.add_text(body, "python ruby go java")
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.add_document(move d2)?
+        let _ = w.commit()?
+
+        // Segment 1: 2 docs
+        // doc3: len 8, tf("rust") = 1
+        // doc4: len 5, tf("rust") = 0
+        let d3 = Document.new(); d3.add_u64(id_f, 3u64); d3.add_text(body, "rust is a systems programming language for speed")
+        let d4 = Document.new(); d4.add_u64(id_f, 4u64); d4.add_text(body, "blood language algebraic effects pure")
+        let _ = w.add_document(move d3)?
+        let _ = w.add_document(move d4)?
+        let _ = w.commit()?
+
+        // Analytical totals: N = 5, total_tokens = 2 + 6 + 4 + 8 + 5 = 25, avgdl = 5.0, df("rust") = 3
+        let searcher = index.searcher()?
+        assert searcher.num_segments() == 2u64
+        assert searcher.num_docs() == 5u64
+        assert searcher.total_num_tokens(body) == 25u64
+        let q_term = Term.from_field_text(body, "rust")
+        assert searcher.doc_freq(q_term) == 3u64
+
+        let idf_arg: f64 = 1.0 + ((5.0 - 3.0 + 0.5) / (3.0 + 0.5))
+        let idf_exact: f64 = idf_arg.ln()
+        let k1: f64 = 1.2
+        let b: f64 = 0.75
+        let avgdl: f64 = 5.0
+        let expect_d1: f64 = idf_exact * (k1 + 1.0) * (3.0 / (3.0 + k1 * (1.0 - b + b * 6.0 / avgdl)))
+        let expect_d0: f64 = idf_exact * (k1 + 1.0) * (1.0 / (1.0 + k1 * (1.0 - b + b * 2.0 / avgdl)))
+        let expect_d3: f64 = idf_exact * (k1 + 1.0) * (1.0 / (1.0 + k1 * (1.0 - b + b * 8.0 / avgdl)))
+        // Verify ordering: doc1 (high tf=3) > doc0 (short len=2, tf=1) > doc3 (long len=8, tf=1)
+        assert expect_d1 > expect_d0 && expect_d0 > expect_d3
+
+        let q = Query.term(q_term)
+        let hits = searcher.search_top_docs(q, TopDocs.with_limit(10u64))?
+        assert hits.len() == 3u64
+        assert searcher.doc(hits[0u64].doc_address)?.get_first_u64(id_f) == .Some(1u64)
+        assert searcher.doc(hits[1u64].doc_address)?.get_first_u64(id_f) == .Some(0u64)
+        assert searcher.doc(hits[2u64].doc_address)?.get_first_u64(id_f) == .Some(3u64)
+        assert approx_eq(hits[0u64].score, expect_d1, 1e-12)
+        assert approx_eq(hits[1u64].score, expect_d0, 1e-12)
+        assert approx_eq(hits[2u64].score, expect_d3, 1e-12)
+
+        // Explain matches computed score
+        let .Some(exp) = searcher.explain(q, hits[0u64].doc_address)? else { assert false; return }
+        assert approx_eq(exp.value, expect_d1, 1e-12)
+        assert exp.details.len() == 3u64
+    }
+}
+
+test "multi-segment delete_term, opstamp ordering, rollback, merge_segments preserving non-stored fields, and byte reload" (_seed: u64, mut _t: std.Tape) {
+    let snapshot: Vec<u8> = []
+    let f_key_id: u32 = 0u32
+    let f_secret_id: u32 = 0u32
+    let f_score_id: u32 = 0u32
+    let f_cat_id: u32 = 0u32
+
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let f_key = sb.add_string_field("key", TextOptions.string_stored())
+        // Indexed ONLY (NOT stored) — must survive merge_segments!
+        let f_secret = sb.add_text_field("secret", TextOptions.text())
+        // Fast ONLY (NOT stored) — must survive merge_segments!
+        let f_score = sb.add_i64_field("score", NumericOptions.fast())
+        // Facet (indexed+fast, NOT stored) — must survive merge_segments!
+        let f_cat = sb.add_facet_field("cat", FacetOptions.default())
+        f_key_id = f_key.id
+        f_secret_id = f_secret.id
+        f_score_id = f_score.id
+        f_cat_id = f_cat.id
+
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        // Commit 1 (segment 1): k1, k2
+        let a1 = Document.new()
+        a1.add_string(f_key, "k1"); a1.add_text(f_secret, "alpha omega"); a1.add_i64(f_score, 10i64); a1.add_facet_text(f_cat, "/g/a")?
+        let a2 = Document.new()
+        a2.add_string(f_key, "k2"); a2.add_text(f_secret, "beta gamma"); a2.add_i64(f_score, 20i64); a2.add_facet_text(f_cat, "/g/b")?
+        let _ = w.add_document(move a1)?
+        let _ = w.add_document(move a2)?
+        let _ = w.commit()?
+
+        // Test rollback discards uncommitted docs
+        let ghost = Document.new()
+        ghost.add_string(f_key, "ghost"); ghost.add_text(f_secret, "phantom")
+        let _ = w.add_document(move ghost)?
+        w.rollback()
+        let _ = w.commit()?
+        assert index.searcher()?.num_docs() == 2u64
+
+        // Commit 2 (segment 2): add k3, delete k1 (in seg1) AND delete+re-add k3 in same commit!
+        let a3_old = Document.new()
+        a3_old.add_string(f_key, "k3"); a3_old.add_text(f_secret, "stale oldword"); a3_old.add_i64(f_score, 30i64); a3_old.add_facet_text(f_cat, "/g/old")?
+        let _ = w.add_document(move a3_old)?
+        let _ = w.delete_term(Term.from_field_text(f_key, "k1"))
+        let _ = w.delete_term(Term.from_field_text(f_key, "k3"))
+        let a3_new = Document.new()
+        a3_new.add_string(f_key, "k3"); a3_new.add_text(f_secret, "fresh newword beta"); a3_new.add_i64(f_score, 35i64); a3_new.add_facet_text(f_cat, "/g/new")?
+        let _ = w.add_document(move a3_new)?
+        let _ = w.commit()?
+
+        let s_before = index.searcher()?
+        assert s_before.num_segments() == 2u64
+        assert s_before.num_docs() == 2u64 // k2 + k3_new alive; k1 and k3_old tombstoned
+        assert s_before.search_count(Query.term(Term.from_field_text(f_secret, "alpha")))? == 0u64
+        assert s_before.search_count(Query.term(Term.from_field_text(f_secret, "stale")))? == 0u64
+        assert s_before.search_count(Query.term(Term.from_field_text(f_secret, "fresh")))? == 1u64
+        assert s_before.search_count(Query.term(Term.from_field_text(f_secret, "beta")))? == 2u64
+
+        // Merge segments -> 1 compacted segment with 0 tombstones, preserving non-stored fields!
+        let .Some(merged_meta) = w.merge_segments()? else { assert false; return }
+        assert merged_meta.max_doc == 2u32
+        assert merged_meta.num_deleted == 0u32
+        assert merged_meta.delete_gen == 0u64
+
+        let s_after = index.searcher()?
+        assert s_after.num_segments() == 1u64
+        assert s_after.num_docs() == 2u64
+        assert s_after.search_count(Query.term(Term.from_field_text(f_secret, "beta")))? == 2u64
+        assert s_after.search_count(Query.term(Term.from_field_text(f_secret, "fresh")))? == 1u64
+        assert s_after.search_count(Query.range_i64(f_score, .Included(25i64), .Included(40i64)))? == 1u64
+        assert s_after.search_count(Query.facet(f_cat, Facet.from_text("/g/new")?))? == 1u64
+        assert s_after.search_count(Query.facet(f_cat, Facet.from_text("/g/old")?))? == 0u64
+
+        // Verify deterministic snapshot export (two consecutive exports produce identical bytes)
+        let snap1 = export_directory_snapshot()?
+        let snap2 = export_directory_snapshot()?
+        assert snap1 == snap2
+        snapshot = move snap1
+    }
+
+    // Reload entire index from binary snapshot bytes inside a brand-new RamDirectoryFrom scope!
+    provide { RamDirectoryFrom(snapshot) } {
+        let reloaded = Index.open()?
+        let searcher = reloaded.searcher()?
+        assert searcher.num_segments() == 1u64
+        assert searcher.num_docs() == 2u64
+
+        let f_key = Field.from_field_id(f_key_id)
+        let f_secret = Field.from_field_id(f_secret_id)
+        let f_score = Field.from_field_id(f_score_id)
+        let f_cat = Field.from_field_id(f_cat_id)
+
+        let hits = searcher.search_top_docs(
+            Query.term(Term.from_field_text(f_secret, "fresh")),
+            TopDocs.with_limit(5u64),
+        )?
+        assert hits.len() == 1u64
+        assert searcher.doc(hits[0u64].doc_address)?.get_first_text(f_key) == .Some("k3")
+        assert searcher.search_count(Query.range_i64(f_score, .Included(15i64), .Included(40i64)))? == 2u64
+
+        let fc = FacetCollector.for_field(f_cat)
+        fc.add_facet_text("/g")?
+        let counts = searcher.search_facets(Query.all(), fc)?
+        let items = counts.get_text("/g")?
+        assert items.len() == 2u64
+        assert items[0u64].facet == Facet.from_text("/g/b")? && items[0u64].count == 1u64
+        assert items[1u64].facet == Facet.from_text("/g/new")? && items[1u64].count == 1u64
+
+        // Deleting all remaining docs and merging compacts to 0 segments cleanly.
+        let w2 = reloaded.writer()
+        let _ = w2.delete_term(Term.from_field_text(f_key, "k2"))
+        let _ = w2.delete_term(Term.from_field_text(f_key, "k3"))
+        let _ = w2.commit()?
+        assert reloaded.searcher()?.num_docs() == 0u64
+        let merged_empty = w2.merge_segments()?
+        assert merged_empty is .None
+        assert reloaded.searcher()?.num_segments() == 0u64
+    }
+}
+
+test "Directory snapshot decoder rejects corrupted bytes cleanly" {
+    let garbage: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let failed = try {
+        let _ = decode_directory_snapshot(garbage.view_of())?
+        false
+    } catch {
+        Error { kind, .. } => kind is .CorruptFormat
+    }
+    assert failed
+}

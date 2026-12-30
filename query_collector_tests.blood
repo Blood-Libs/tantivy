@@ -1,0 +1,440 @@
+/// End-to-end tests for PhraseQuery (with slop), nested BooleanQuery, RangeQuery on fast fields,
+/// PrefixQuery, FuzzyTermQuery, BoostQuery, TopDocs tie-breaking, FacetCollector hierarchy,
+/// QueryParser (all operators & error modes), and PT-BR accented full-text search.
+namespace tantivy
+
+test "PhraseQuery exact match, slop 1 and 2, 3-term carrying slop, multi-value gap, and no-positions error" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let id_f = sb.add_u64_field("id", NumericOptions.stored())
+        let body = sb.add_text_field("body", TextOptions.text_stored())
+        let nopos = sb.add_text_field(
+            "nopos",
+            TextOptions.default().set_indexing_options(
+                TextFieldIndexing.default().set_index_option(.WithFreqs),
+            ),
+        )
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        let d0 = Document.new(); d0.add_u64(id_f, 0u64); d0.add_text(body, "the big wolf ran away")
+        let d1 = Document.new(); d1.add_u64(id_f, 1u64); d1.add_text(body, "the big bad wolf hid in the woods")
+        let d2 = Document.new(); d2.add_u64(id_f, 2u64); d2.add_text(body, "the big very bad wolf ran")
+        let d3 = Document.new(); d3.add_u64(id_f, 3u64); d3.add_text(body, "big wolf and again big wolf")
+        // Multi-value field: "big" at end of value 1, "wolf" at start of value 2 (gap prevents exact phrase!)
+        let d4 = Document.new()
+        d4.add_u64(id_f, 4u64)
+        d4.add_text(body, "something big")
+        d4.add_text(body, "wolf appears")
+        d4.add_text(nopos, "big wolf")
+
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.add_document(move d2)?
+        let _ = w.add_document(move d3)?
+        let _ = w.add_document(move d4)?
+        let _ = w.commit()?
+
+        let s = index.searcher()?
+
+        // Exact phrase "big wolf" (slop=0): matches d0 (tf=1) and d3 (tf=2), NOT d1/d2/d4
+        let q0 = Query.phrase(body, ["big", "wolf"])
+        let h0 = s.search_top_docs(q0, TopDocs.with_limit(10u64))?
+        assert h0.len() == 2u64
+        // d3 has phrase_count=2 so it outranks d0 (phrase_count=1)
+        assert s.doc(h0[0u64].doc_address)?.get_first_u64(id_f) == .Some(3u64)
+        assert s.doc(h0[1u64].doc_address)?.get_first_u64(id_f) == .Some(0u64)
+        assert h0[0u64].score > h0[1u64].score
+
+        // Slop=1: "big wolf"~1 matches d0, d1 ("big bad wolf"), d3, and d4 (gap=2 => pos 1 vs 3 => diff 1)
+        let q1 = Query.phrase_with_slop(body, ["big", "wolf"], 1u32)
+        assert s.search_count(q1)? == 4u64
+
+        // Slop=2: "big wolf"~2 also matches d2 ("big very bad wolf")
+        let q2 = Query.phrase_with_slop(body, ["big", "wolf"], 2u32)
+        assert s.search_count(q2)? == 5u64
+
+        // 3-term carrying slop: "the big wolf"
+        // slop=0 -> d0 only; slop=1 -> d0 and d1 ("the big bad wolf"); slop=2 -> d0, d1, d2
+        assert s.search_count(Query.phrase_with_slop(body, ["the", "big", "wolf"], 0u32))? == 1u64
+        assert s.search_count(Query.phrase_with_slop(body, ["the", "big", "wolf"], 1u32))? == 2u64
+        assert s.search_count(Query.phrase_with_slop(body, ["the", "big", "wolf"], 2u32))? == 3u64
+
+        // Phrase query on field without positions fails with FieldNoPositions
+        let no_pos_err = try {
+            let _ = s.search_count(Query.phrase(nopos, ["big", "wolf"]))?
+            false
+        } catch {
+            Error { kind, .. } => kind is .FieldNoPositions
+        }
+        assert no_pos_err
+    }
+}
+
+test "BooleanQuery nested combinations, required-optional boosting, minimum_number_should_match, and BoostQuery" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let id_f = sb.add_u64_field("id", NumericOptions.stored())
+        let tags = sb.add_text_field("tags", TextOptions.text_stored())
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        let d0 = Document.new(); d0.add_u64(id_f, 0u64); d0.add_text(tags, "rust fast safe")
+        let d1 = Document.new(); d1.add_u64(id_f, 1u64); d1.add_text(tags, "rust slow legacy")
+        let d2 = Document.new(); d2.add_u64(id_f, 2u64); d2.add_text(tags, "blood pure effects fast")
+        let d3 = Document.new(); d3.add_u64(id_f, 3u64); d3.add_text(tags, "blood pure legacy")
+        let d4 = Document.new(); d4.add_u64(id_f, 4u64); d4.add_text(tags, "python dynamic")
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.add_document(move d2)?
+        let _ = w.add_document(move d3)?
+        let _ = w.add_document(move d4)?
+        let _ = w.commit()?
+
+        let s = index.searcher()?
+
+        // Required-optional: +rust fast -> matches d0 and d1, with d0 ranked higher due to `fast`
+        let req_opt = Query.boolean([
+            BooleanClause { occur: .Must, query: Query.term(Term.from_field_text(tags, "rust")) },
+            BooleanClause { occur: .Should, query: Query.term(Term.from_field_text(tags, "fast")) },
+        ])
+        let h_ro = s.search_top_docs(req_opt, TopDocs.with_limit(5u64))?
+        assert h_ro.len() == 2u64
+        assert s.doc(h_ro[0u64].doc_address)?.get_first_u64(id_f) == .Some(0u64)
+        assert s.doc(h_ro[1u64].doc_address)?.get_first_u64(id_f) == .Some(1u64)
+        assert h_ro[0u64].score > h_ro[1u64].score
+
+        // Nested: (rust OR blood) AND NOT legacy -> matches d0 and d2 only
+        let inner_or = Query.boolean([
+            BooleanClause { occur: .Should, query: Query.term(Term.from_field_text(tags, "rust")) },
+            BooleanClause { occur: .Should, query: Query.term(Term.from_field_text(tags, "blood")) },
+        ])
+        let nested = Query.boolean([
+            BooleanClause { occur: .Must, query: move inner_or },
+            BooleanClause { occur: .MustNot, query: Query.term(Term.from_field_text(tags, "legacy")) },
+        ])
+        assert s.search_count(nested)? == 2u64
+
+        // minimum_number_should_match = 2 across [blood, pure, fast]: matches d2 (3/3) and d3 (2/3), not d0 (1/3)
+        let min2 = Query.boolean_with_min_should([
+            BooleanClause { occur: .Should, query: Query.term(Term.from_field_text(tags, "blood")) },
+            BooleanClause { occur: .Should, query: Query.term(Term.from_field_text(tags, "pure")) },
+            BooleanClause { occur: .Should, query: Query.term(Term.from_field_text(tags, "fast")) },
+        ], 2u64)
+        assert s.search_count(min2)? == 2u64
+
+        // BoostQuery multiplies exact score
+        let base_q = Query.term(Term.from_field_text(tags, "python"))
+        let h_base = s.search_top_docs(base_q, TopDocs.with_limit(1u64))?
+        let h_boost = s.search_top_docs(Query.boost(move base_q, 2.5), TopDocs.with_limit(1u64))?
+        assert h_base.len() == 1u64 && h_boost.len() == 1u64
+        assert (h_boost[0u64].score - h_base[0u64].score * 2.5).abs() < 1e-12
+    }
+}
+
+test "RangeQuery on I64, U64, F64 fast fields with inclusive/exclusive/unbounded bounds and segment pruning" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let temp = sb.add_i64_field("temp", NumericOptions.fast().set_stored())
+        let qty = sb.add_u64_field("qty", NumericOptions.fast().set_stored())
+        let price = sb.add_f64_field("price", NumericOptions.fast().set_stored())
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        // Segment 0: low range
+        let d0 = Document.new(); d0.add_i64(temp, -20i64); d0.add_u64(qty, 5u64); d0.add_f64(price, 9.99)
+        let d1 = Document.new(); d1.add_i64(temp, 0i64); d1.add_u64(qty, 10u64); d1.add_f64(price, 19.50)
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.commit()?
+
+        // Segment 1: high range
+        let d2 = Document.new(); d2.add_i64(temp, 15i64); d2.add_u64(qty, 50u64); d2.add_f64(price, 49.90)
+        let d3 = Document.new(); d3.add_i64(temp, 35i64); d3.add_u64(qty, 100u64); d3.add_f64(price, 120.00)
+        let _ = w.add_document(move d2)?
+        let _ = w.add_document(move d3)?
+        let _ = w.commit()?
+
+        let s = index.searcher()?
+        assert s.num_segments() == 2u64
+
+        // I64 inclusive vs exclusive
+        assert s.search_count(Query.range_i64(temp, .Included(-20i64), .Included(15i64)))? == 3u64
+        assert s.search_count(Query.range_i64(temp, .Excluded(-20i64), .Excluded(15i64)))? == 1u64
+        assert s.search_count(Query.range_i64(temp, .Included(100i64), .Unbounded))? == 0u64 // both segments pruned
+
+        // U64 bounds
+        assert s.search_count(Query.range_u64(qty, .Included(10u64), .Excluded(100u64)))? == 2u64
+        assert s.search_count(Query.range_u64(qty, .Unbounded, .Included(10u64)))? == 2u64
+
+        // F64 bounds
+        assert s.search_count(Query.range_f64(price, .Included(10.0), .Included(50.0)))? == 2u64
+        assert s.search_count(Query.range_f64(price, .Excluded(49.90), .Unbounded))? == 1u64
+    }
+}
+
+test "PrefixQuery and FuzzyTermQuery (Levenshtein + Damerau transposition + prefix mode + PT-BR Unicode)" (_seed: u64, mut _t: std.Tape) {
+    // Unit checks on edit distance
+    assert levenshtein_distance("diary", "dairy", true) == 1u64
+    assert levenshtein_distance("diary", "dairy", false) == 2u64
+    assert levenshtein_distance("coração", "coracão", false) == 1u64
+    assert levenshtein_distance("kitten", "sitting", false) == 3u64
+
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let title = sb.add_text_field("title", TextOptions.text_stored())
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        let titles: Vec<str> = [
+            "The Name of the Wind",
+            "The Diary of Muadib",
+            "A Dairy Cow",
+            "The Diary of a Young Girl",
+            "Compiler Architecture",
+            "Computation Theory",
+            "Coração Brasileiro",
+        ]
+        for t in titles {
+            let d = Document.new()
+            d.add_text(title, t.clone())
+            let _ = w.add_document(move d)?
+        }
+        let _ = w.commit()?
+        let s = index.searcher()?
+
+        // PrefixQuery: "comp*" matches Compiler & Computation (2 docs)
+        assert s.search_count(Query.prefix(title, "comp"))? == 2u64
+        assert s.search_count(Query.prefix(title, "xyz"))? == 0u64
+
+        // FuzzyTermQuery: "diary" with distance=1, transposition_cost_one=true matches Diary (2) + Dairy (1) = 3
+        assert s.search_count(Query.fuzzy(title, "diary", 1u8, true))? == 3u64
+        // With transposition_cost_one=false, distance=1 matches only Diary (2), NOT Dairy!
+        assert s.search_count(Query.fuzzy(title, "diary", 1u8, false))? == 2u64
+        // Distance=2 with transposition_cost_one=false matches both Diary and Dairy (3)
+        assert s.search_count(Query.fuzzy(title, "diary", 2u8, false))? == 3u64
+
+        // Prefix fuzzy mode: "compil" distance=1 matches "compiler"
+        assert s.search_count(Query.fuzzy_prefix(title, "compil", 1u8, true))? == 1u64
+        // Unicode accented fuzzy: "coracão" (missing cedilla) distance=1 matches "coração"
+        assert s.search_count(Query.fuzzy(title, "coracão", 1u8, true))? == 1u64
+
+        // Distance > 2 rejected cleanly
+        let bad_dist = try {
+            let _ = s.search_count(Query.fuzzy(title, "diary", 3u8, true))?
+            false
+        } catch {
+            Error { kind, .. } => kind is .InvalidArgument
+        }
+        assert bad_dist
+    }
+}
+
+test "TopDocs bounded heap, offset pagination, and deterministic DocAddress tie-breaking" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let id_f = sb.add_u64_field("id", NumericOptions.stored())
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        // 2 segments of 3 docs each -> AllQuery yields identical score 1.0 for all 6 docs
+        for i in 0u64..3u64 {
+            let d = Document.new(); d.add_u64(id_f, i)
+            let _ = w.add_document(move d)?
+        }
+        let _ = w.commit()?
+        for i in 3u64..6u64 {
+            let d = Document.new(); d.add_u64(id_f, i)
+            let _ = w.add_document(move d)?
+        }
+        let _ = w.commit()?
+
+        let s = index.searcher()?
+        let page1 = s.search_top_docs(Query.all(), TopDocs.with_limit(3u64))?
+        assert page1.len() == 3u64
+        assert page1[0u64].doc_address == DocAddress.new(0u32, 0u32)
+        assert page1[1u64].doc_address == DocAddress.new(0u32, 1u32)
+        assert page1[2u64].doc_address == DocAddress.new(0u32, 2u32)
+
+        let page2 = s.search_top_docs(Query.all(), TopDocs.with_limit(2u64).and_offset(3u64))?
+        assert page2.len() == 2u64
+        assert page2[0u64].doc_address == DocAddress.new(1u32, 0u32)
+        assert page2[1u64].doc_address == DocAddress.new(1u32, 1u32)
+
+        // Offset past end returns empty
+        let empty = s.search_top_docs(Query.all(), TopDocs.with_limit(5u64).and_offset(10u64))?
+        assert empty.is_empty()
+    }
+}
+
+test "FacetCollector hierarchical counts and top_k (exact Tantivy facet_collector.rs book example)" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let facet = sb.add_facet_field("facet", FacetOptions.default())
+        let title = sb.add_text_field("title", TextOptions.text_stored())
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        let b1 = Document.new()
+        b1.add_text(title, "The Name of the Wind")
+        b1.add_facet_text(facet, "/lang/en")?
+        b1.add_facet_text(facet, "/category/fiction/fantasy")?
+
+        let b2 = Document.new()
+        b2.add_text(title, "Dune")
+        b2.add_facet_text(facet, "/lang/en")?
+        b2.add_facet_text(facet, "/category/fiction/sci-fi")?
+
+        // Book 3 has TWO fiction subfacets -> must count ONCE under /category/fiction!
+        let b3 = Document.new()
+        b3.add_text(title, "La Vénus d'Ille")
+        b3.add_facet_text(facet, "/lang/fr")?
+        b3.add_facet_text(facet, "/category/fiction/fantasy")?
+        b3.add_facet_text(facet, "/category/fiction/horror")?
+
+        let b4 = Document.new()
+        b4.add_text(title, "The Diary of a Young Girl")
+        b4.add_facet_text(facet, "/lang/en")?
+        b4.add_facet_text(facet, "/category/biography")?
+
+        let _ = w.add_document(move b1)?
+        let _ = w.add_document(move b2)?
+        let _ = w.add_document(move b3)?
+        let _ = w.add_document(move b4)?
+        let _ = w.commit()?
+
+        let s = index.searcher()?
+
+        // 1. /lang and /category
+        let fc1 = FacetCollector.for_field(facet)
+        fc1.add_facet_text("/lang")?
+        fc1.add_facet_text("/category")?
+        let counts1 = s.search_facets(Query.all(), fc1)?
+
+        let cats = counts1.get_text("/category")?
+        assert cats.len() == 2u64
+        assert cats[0u64].facet == Facet.from_text("/category/biography")? && cats[0u64].count == 1u64
+        assert cats[1u64].facet == Facet.from_text("/category/fiction")? && cats[1u64].count == 3u64
+
+        let langs = counts1.get_text("/lang")?
+        assert langs.len() == 2u64
+        assert langs[0u64].facet == Facet.from_text("/lang/en")? && langs[0u64].count == 3u64
+        assert langs[1u64].facet == Facet.from_text("/lang/fr")? && langs[1u64].count == 1u64
+
+        // 2. /category/fiction breakdown + top_k
+        let fc2 = FacetCollector.for_field(facet)
+        fc2.add_facet_text("/category/fiction")?
+        let counts2 = s.search_facets(Query.all(), fc2)?
+        let sub = counts2.get_text("/category/fiction")?
+        assert sub.len() == 3u64
+        assert sub[0u64].facet == Facet.from_text("/category/fiction/fantasy")? && sub[0u64].count == 2u64
+        assert sub[1u64].facet == Facet.from_text("/category/fiction/horror")? && sub[1u64].count == 1u64
+        assert sub[2u64].facet == Facet.from_text("/category/fiction/sci-fi")? && sub[2u64].count == 1u64
+
+        let top1 = counts2.top_k_text("/category/fiction", 1u64)?
+        assert top1.len() == 1u64
+        assert top1[0u64].facet == Facet.from_text("/category/fiction/fantasy")? && top1[0u64].count == 2u64
+
+        // 3. Root "/" facet counts
+        let fc3 = FacetCollector.for_field(facet)
+        fc3.add_facet(Facet.root())
+        let counts3 = s.search_facets(Query.all(), fc3)?
+        let root_children = counts3.get(Facet.root())
+        assert root_children.len() == 2u64
+        assert root_children[0u64].facet == Facet.from_text("/category")? && root_children[0u64].count == 4u64
+        assert root_children[1u64].facet == Facet.from_text("/lang")? && root_children[1u64].count == 4u64
+    }
+}
+
+test "QueryParser complex syntax, operator precedence, ranges, boosts, PT-BR accents, and error validation" (_seed: u64, mut _t: std.Tape) {
+    provide { RamDirectory } {
+        let sb = Schema.builder()
+        let title = sb.add_text_field("title", TextOptions.text_stored().set_tokenizer("pt_ascii"))
+        let body = sb.add_text_field("body", TextOptions.text_stored().set_tokenizer("pt_ascii"))
+        let year = sb.add_i64_field("year", NumericOptions.indexed_fast_stored())
+        let rating = sb.add_f64_field("rating", NumericOptions.indexed_fast_stored())
+        let pub_flag = sb.add_bool_field("published", NumericOptions.indexed_fast_stored())
+        let cat = sb.add_facet_field("cat", FacetOptions.default())
+        let raw_note = sb.add_text_field("note", TextOptions.stored()) // NOT indexed
+        let index = Index.create(sb.build())?
+        let w = index.writer()
+
+        let d0 = Document.new()
+        d0.add_text(title, "Programação em São Paulo")
+        d0.add_text(body, "Guia prático de busca textual rápida e coração aberto")
+        d0.add_i64(year, 2024i64); d0.add_f64(rating, 4.8); d0.add_bool(pub_flag, true)
+        d0.add_facet_text(cat, "/tech/busca")?
+        d0.add_text(raw_note, "internal")
+
+        let d1 = Document.new()
+        d1.add_text(title, "Ação e Educação Pública")
+        d1.add_text(body, "Relatório anual sobre cafés especiais e inovação")
+        d1.add_i64(year, 2021i64); d1.add_f64(rating, 3.5); d1.add_bool(pub_flag, true)
+        d1.add_facet_text(cat, "/edu/publica")?
+
+        let d2 = Document.new()
+        d2.add_text(title, "Rascunho sobre Busca")
+        d2.add_text(body, "Texto sobre busca com motor muito rápido em memória")
+        d2.add_i64(year, 2025i64); d2.add_f64(rating, 4.2); d2.add_bool(pub_flag, false)
+        d2.add_facet_text(cat, "/tech/rascunho")?
+
+        let _ = w.add_document(move d0)?
+        let _ = w.add_document(move d1)?
+        let _ = w.add_document(move d2)?
+        let _ = w.commit()?
+
+        let s = index.searcher()?
+        let qp = QueryParser.for_index(index, [title, body])
+        qp.set_field_boost(title, 2.0)
+
+        // PT-BR accent-insensitive term & phrase queries
+        assert s.search_count(qp.parse_query("programacao")?)? == 1u64
+        assert s.search_count(qp.parse_query("PROGRAMAÇÃO")?)? == 1u64
+        assert s.search_count(qp.parse_query("title:\"sao paulo\"")?)? == 1u64
+        assert s.search_count(qp.parse_query("\"busca rapida\"~1")?)? == 1u64 // "busca textual rápida"
+        assert s.search_count(qp.parse_query("\"busca rapido\"~2")?)? == 0u64 // "busca com motor muito rápido" has 3 intervening words
+        assert s.search_count(qp.parse_query("\"busca rapido\"~3")?)? == 1u64
+
+        // Prefix & Fuzzy with PT-BR normalization
+        assert s.search_count(qp.parse_query("educaç*")?)? == 1u64
+        assert s.search_count(qp.parse_query("coracoo~1")?)? == 1u64 // distance 1 to "coracao"
+
+        // Boolean operators, +must, -must_not, NOT, parentheses, precedence (AND tighter than OR)
+        assert s.search_count(qp.parse_query("+busca -rascunho")?)? == 1u64
+        assert s.search_count(qp.parse_query("busca AND NOT published:false")?)? == 1u64
+        assert s.search_count(qp.parse_query("acao OR busca AND published:true")?)? == 2u64
+        assert s.search_count(qp.parse_query("(acao OR busca) AND published:true")?)? == 2u64
+        assert s.search_count(qp.parse_query("title:(programacao OR acao)")?)? == 2u64
+
+        // Ranges (inclusive, exclusive, open bounds, floats) + Facet filter + AllQuery '*'
+        assert s.search_count(qp.parse_query("year:[2024 TO 2025]")?)? == 2u64
+        assert s.search_count(qp.parse_query("year:{2021 TO 2025}")?)? == 1u64
+        assert s.search_count(qp.parse_query("rating:[4.5 TO *]")?)? == 1u64
+        assert s.search_count(qp.parse_query("cat:/tech AND published:true")?)? == 1u64
+        assert s.search_count(qp.parse_query("*")?)? == 3u64
+
+        // Boost syntax `term^2.5` changes ranking deterministically
+        let h_boost = s.search_top_docs(
+            qp.parse_query("acao^5.0 OR programacao^1.0")?,
+            TopDocs.with_limit(2u64),
+        )?
+        assert h_boost.len() == 2u64
+        assert s.doc(h_boost[0u64].doc_address)?.get_first_text(title) == .Some("Ação e Educação Pública")
+
+        // Conjunction-by-default mode
+        let qp_and = QueryParser.for_index(index, [title, body])
+        qp_and.set_conjunction_by_default(true)
+        assert s.search_count(qp_and.parse_query("busca coracao")?)? == 1u64
+        assert s.search_count(qp_and.parse_query("busca cafe")?)? == 0u64
+
+        // Strict QueryParser error diagnostics
+        let e_all_neg = try { let _ = qp.parse_query("-rascunho")?; false } catch { Error { kind, .. } => kind is .AllButQueryForbidden }
+        let e_bad_field = try { let _ = qp.parse_query("ghost:foo")?; false } catch { Error { kind, .. } => kind is .FieldDoesNotExist }
+        let e_not_idx = try { let _ = qp.parse_query("note:internal")?; false } catch { Error { kind, .. } => kind is .FieldNotIndexed }
+        let e_bad_int = try { let _ = qp.parse_query("year:abc")?; false } catch { Error { kind, .. } => kind is .QueryTypeError }
+        let e_neg_boost = try { let _ = qp.parse_query("busca^-1.0")?; false } catch { Error { kind, .. } => kind is .QuerySyntaxError }
+        let e_unclosed = try { let _ = qp.parse_query("\"unclosed")?; false } catch { Error { kind, .. } => kind is .QuerySyntaxError }
+        let e_bad_dist = try { let _ = qp.parse_query("busca~3")?; false } catch { Error { kind, .. } => kind is .QuerySyntaxError }
+        assert e_all_neg && e_bad_field && e_not_idx && e_bad_int && e_neg_boost && e_unclosed && e_bad_dist
+    }
+}

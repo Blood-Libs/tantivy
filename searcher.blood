@@ -1,0 +1,832 @@
+/// Query execution engine (`Searcher`): multi-segment BM25 scoring, phrase/slop evaluation,
+/// nested boolean combination, columnar fast-field range queries, prefix/fuzzy dictionary
+/// expansion, hierarchical facet filtering/collection, and score explanations.
+namespace tantivy
+
+/// Live scored hit within a single segment (always sorted strictly ascending by `doc_id`).
+@derive(Copy, Eq, Show)
+pub struct SegmentHit {
+    pub doc_id: u32
+    pub score: f64
+}
+
+/// Snapshot reader over all committed segments of an index, driving queries and collectors.
+pub struct Searcher {
+    pub schema: Schema
+    pub segments: Vec<SegmentReader>
+}
+
+/// Opens a consistent [[Searcher]] snapshot for `index` from the active [[Directory]].
+pub fn Index.searcher(index: Index) -> Searcher needs { Directory } fails { Error } {
+    let _ = index.schema.num_fields()
+    Searcher.open()?
+}
+
+/// Opens a [[Searcher]] directly from `meta.bin` and segment files in the active [[Directory]].
+pub fn Searcher.open() -> Searcher needs { Directory } fails { Error } {
+    let meta = IndexMeta.load()?
+    let readers: Vec<SegmentReader> = Vec.with_capacity(meta.segments.len())
+    for seg_meta in meta.segments {
+        readers.push(SegmentReader.open(seg_meta)?)
+    }
+    Searcher { schema: meta.schema, segments: readers }
+}
+
+/// Borrows the index [[Schema]].
+pub fn Searcher.schema_view(s: Searcher) -> view Schema {
+    s.schema
+}
+
+/// Number of committed segments in this snapshot.
+pub fn Searcher.num_segments(s: Searcher) -> u64 {
+    s.segments.len()
+}
+
+/// Returns metadata for all segments in this snapshot.
+pub fn Searcher.segment_metas(s: Searcher) -> Vec<SegmentMeta> {
+    let out: Vec<SegmentMeta> = Vec.with_capacity(s.segments.len())
+    for sr in s.segments {
+        out.push(sr.meta)
+    }
+    out
+}
+
+/// Total number of live (non-deleted) documents across all segments.
+pub fn Searcher.num_docs(s: Searcher) -> u64 {
+    let total: u64 = 0u64
+    for sr in s.segments {
+        total += sr.num_docs().to_u64()
+    }
+    total
+}
+
+/// Total document capacity (`sum(max_doc)`) across all segments, used as `N` in Tantivy's BM25.
+pub fn Searcher.total_num_docs(s: Searcher) -> u64 {
+    let total: u64 = 0u64
+    for sr in s.segments {
+        total += sr.max_doc().to_u64()
+    }
+    total
+}
+
+/// Total number of tokens indexed in `field` across all segments.
+pub fn Searcher.total_num_tokens(s: Searcher, field: Field) -> u64 {
+    let total: u64 = 0u64
+    for sr in s.segments {
+        total += sr.total_num_tokens(field)
+    }
+    total
+}
+
+/// Global document frequency of `term` summed across all segments.
+pub fn Searcher.doc_freq(s: Searcher, term: Term) -> u64 {
+    let total: u64 = 0u64
+    for sr in s.segments {
+        total += sr.doc_freq(term).to_u64()
+    }
+    total
+}
+
+/// Average field length (`total_num_tokens / total_num_docs`) used in BM25 normalization.
+pub fn Searcher.average_fieldnorm(s: Searcher, field: Field) -> f64 {
+    let docs = s.total_num_docs()
+    if docs == 0u64 {
+        return 1.0
+    }
+    let toks = s.total_num_tokens(field)
+    if toks == 0u64 {
+        return 1.0
+    }
+    toks.to_f64() / docs.to_f64()
+}
+
+/// Retrieves the stored [[Document]] at `addr`.
+pub fn Searcher.doc(s: Searcher, addr: DocAddress) -> Document fails { Error } {
+    let seg_idx: u64 = addr.segment_ord.to_u64()
+    if seg_idx >= s.segments.len() {
+        fail Error.new(.DocOutOfBounds, "segment ordinal ${addr.segment_ord} out of bounds")
+    }
+    s.segments[seg_idx].doc(addr.doc_id)?
+}
+
+// ---------------------------------------------------------------------------
+// Sorted hit list combinators (intersection, union, exclusion, boost)
+// ---------------------------------------------------------------------------
+
+priv fn intersect_hits_sum(a: [SegmentHit], b: [SegmentHit]) -> Vec<SegmentHit> {
+    let out: Vec<SegmentHit> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    while i < na && j < nb {
+        let da: u32 = a[i].doc_id
+        let db: u32 = b[j].doc_id
+        if da < db {
+            i += 1u64
+        } else if db < da {
+            j += 1u64
+        } else {
+            out.push(SegmentHit { doc_id: da, score: a[i].score + b[j].score })
+            i += 1u64
+            j += 1u64
+        }
+    }
+    out
+}
+
+priv fn filter_excluded_hits(move hits: Vec<SegmentHit>, excluded: BitSet) -> Vec<SegmentHit> {
+    if excluded.is_empty() {
+        return hits
+    }
+    let out: Vec<SegmentHit> = Vec.with_capacity(hits.len())
+    for h in move hits {
+        if !excluded.contains(h.doc_id) {
+            out.push(h)
+        }
+    }
+    out
+}
+
+priv fn bitset_to_const_hits(sr: SegmentReader, bs: BitSet, score: f64) -> Vec<SegmentHit> {
+    let out: Vec<SegmentHit> = []
+    for d in 0u32..sr.max_doc() {
+        if bs.contains(d) && !sr.is_deleted(d) {
+            out.push(SegmentHit { doc_id: d, score })
+        }
+    }
+    out
+}
+
+/// Evaluates `TermQuery` on segment `seg_idx` with Tantivy's BM25 scorer.
+priv fn eval_term_segment(s: Searcher, seg_idx: u64, term: Term) -> Vec<SegmentHit> fails { Error } {
+    let sr = s.segments[seg_idx]
+    let .Some(ipos) = sr.inverted_index_pos(term.field) else {
+        return []
+    }
+    let postings = sr.inverted_indices[ipos].postings_for_term(term.key)?
+    if postings.is_empty() {
+        return []
+    }
+    let df = s.doc_freq(term)
+    let total_docs = s.total_num_docs()
+    let avg_fnm = s.average_fieldnorm(term.field)
+    let weight = Bm25Weight.for_one_term(df, total_docs, avg_fnm)
+    let out: Vec<SegmentHit> = Vec.with_capacity(postings.len())
+    for p in postings {
+        if !sr.is_deleted(p.doc_id) {
+            let fnm_id = sr.fieldnorm_id(term.field, p.doc_id)
+            let sc = weight.score(fnm_id, p.term_freq)
+            out.push(SegmentHit { doc_id: p.doc_id, score: sc })
+        }
+    }
+    out
+}
+
+/// Evaluates `PhraseQuery` (exact or with `slop`) on segment `seg_idx` with BM25 over `phrase_count`.
+priv fn eval_phrase_segment(
+    s: Searcher,
+    seg_idx: u64,
+    field: Field,
+    terms: [PhraseTerm],
+    slop: u32,
+) -> Vec<SegmentHit> fails { Error } {
+    if terms.is_empty() {
+        return []
+    }
+    if terms.len() == 1u64 {
+        return eval_term_segment(s, seg_idx, Term.from_field_text(field, terms[0u64].term.clone()))?
+    }
+    let entry = s.schema.get_field_entry(field)?
+    if !entry.has_positions() {
+        fail Error.new(.FieldNoPositions, "field '${entry.name}' does not have positions indexed")
+    }
+    let sr = s.segments[seg_idx]
+    let .Some(ipos) = sr.inverted_index_pos(field) else {
+        return []
+    }
+
+    // Load postings for every phrase term and sum global IDFs (Tantivy Bm25Weight::for_terms).
+    let total_docs = s.total_num_docs()
+    let idf_sum: f64 = 0.0
+    let term_postings: Vec<Vec<Posting>> = Vec.with_capacity(terms.len())
+    let term_offsets: Vec<u32> = Vec.with_capacity(terms.len())
+    for pt in terms {
+        let t = Term.from_field_text(field, pt.term.clone())
+        let df = s.doc_freq(t)
+        idf_sum += bm25_idf(df, total_docs)
+        let ps = sr.inverted_indices[ipos].postings_for_term(pt.term)?
+        if ps.is_empty() {
+            return []
+        }
+        term_postings.push(move ps)
+        term_offsets.push(pt.offset)
+    }
+
+    let avg_fnm = s.average_fieldnorm(field)
+    let weight = Bm25Weight.from_idf(idf_sum, avg_fnm)
+
+    // Intersect doc_ids across all posting lists using cursor pointers.
+    let num_terms: u64 = term_postings.len()
+    let cursors: Vec<u64> = Vec.filled(num_terms, 0u64)
+    let out: Vec<SegmentHit> = []
+
+    while cursors[0u64] < term_postings[0u64].len() {
+        let target: u32 = term_postings[0u64][cursors[0u64]].doc_id
+        let all_match: bool = true
+        let advanced_target: u32 = target
+        let k: u64 = 1u64
+        while k < num_terms {
+            let ck: u64 = cursors[k]
+            let plen: u64 = term_postings[k].len()
+            while ck < plen && term_postings[k][ck].doc_id < target {
+                ck += 1u64
+            }
+            cursors[k] = ck
+            if ck >= plen {
+                return out
+            }
+            let dk: u32 = term_postings[k][ck].doc_id
+            if dk > target {
+                if dk > advanced_target {
+                    advanced_target = dk
+                }
+                all_match = false
+            }
+            k += 1u64
+        }
+        if all_match {
+            if !sr.is_deleted(target) {
+                let pos_lists: Vec<Vec<u32>> = Vec.with_capacity(num_terms)
+                for m in 0u64..num_terms {
+                    pos_lists.push(term_postings[m][cursors[m]].positions.clone())
+                }
+                let pcount = compute_phrase_frequency(
+                    term_offsets.view_of(),
+                    pos_lists.view_of(),
+                    slop,
+                )
+                if pcount > 0u32 {
+                    let fnm_id = sr.fieldnorm_id(field, target)
+                    let sc = weight.score(fnm_id, pcount)
+                    out.push(SegmentHit { doc_id: target, score: sc })
+                }
+            }
+            for m in 0u64..num_terms {
+                cursors[m] += 1u64
+            }
+        } else {
+            // Advance cursor 0 up to advanced_target.
+            let c0: u64 = cursors[0u64]
+            let p0_len: u64 = term_postings[0u64].len()
+            while c0 < p0_len && term_postings[0u64][c0].doc_id < advanced_target {
+                c0 += 1u64
+            }
+            cursors[0u64] = c0
+        }
+    }
+    out
+}
+
+/// Evaluates `RangeQuery` on segment `seg_idx` using columnar fast fields (with min/max pruning)
+/// or inverted-index term range scan when fast fields are not enabled.
+priv fn eval_range_segment(
+    s: Searcher,
+    seg_idx: u64,
+    field: Field,
+    spec: RangeSpec,
+) -> Vec<SegmentHit> fails { Error } {
+    let entry = s.schema.get_field_entry(field)?
+    let sr = s.segments[seg_idx]
+    let max_doc = sr.max_doc()
+    if max_doc == 0u32 {
+        return []
+    }
+
+    match spec {
+        .I64 { lower, upper } => {
+            if sr.fast_column_pos(field) is .Some(fpos) {
+                if sr.fast_fields[fpos].column is .I64 { offsets, values, min_val, max_val, has_values } {
+                    if !has_values { return [] }
+                    let pruned: bool = match lower {
+                        .Included(lo) => lo > max_val,
+                        .Excluded(lo) => lo >= max_val,
+                        .Unbounded => false,
+                    } || match upper {
+                        .Included(hi) => hi < min_val,
+                        .Excluded(hi) => hi <= min_val,
+                        .Unbounded => false,
+                    }
+                    if pruned { return [] }
+                    let out: Vec<SegmentHit> = []
+                    for d in 0u32..max_doc {
+                        if sr.is_deleted(d) { continue }
+                        let di: u64 = d.to_u64()
+                        if di + 1u64 >= offsets.len() { continue }
+                        let a: u64 = offsets[di].to_u64()
+                        let b: u64 = offsets[di + 1u64].to_u64()
+                        let matched: bool = for k in a..b {
+                            if i64_in_bounds(values[k], lower, upper) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if matched {
+                            out.push(SegmentHit { doc_id: d, score: 1.0 })
+                        }
+                    }
+                    return out
+                }
+            }
+            if sr.inverted_index_pos(field) is .Some(ipos) {
+                let lo_b: StrBound = match lower {
+                    .Included(v) => .Included(encode_i64_term_key(v)),
+                    .Excluded(v) => .Excluded(encode_i64_term_key(v)),
+                    .Unbounded => .Unbounded,
+                }
+                let hi_b: StrBound = match upper {
+                    .Included(v) => .Included(encode_i64_term_key(v)),
+                    .Excluded(v) => .Excluded(encode_i64_term_key(v)),
+                    .Unbounded => .Unbounded,
+                }
+                let fidx = sr.inverted_indices[ipos]
+                let matching = fidx.terms_in_range(lo_b, hi_b)
+                let bs = BitSet.with_max_value(max_doc)
+                for te in matching {
+                    for p in fidx.decode_postings(te)? {
+                        let _ = bs.insert(p.doc_id)
+                    }
+                }
+                return bitset_to_const_hits(sr, bs, 1.0)
+            }
+            fail Error.new(.FieldNotFast, "field '${entry.name}' is neither fast nor indexed for I64 range query")
+        }
+        .U64 { lower, upper } => {
+            if sr.fast_column_pos(field) is .Some(fpos) {
+                if sr.fast_fields[fpos].column is .U64 { offsets, values, min_val, max_val, has_values } {
+                    if !has_values { return [] }
+                    let pruned: bool = match lower {
+                        .Included(lo) => lo > max_val,
+                        .Excluded(lo) => lo >= max_val,
+                        .Unbounded => false,
+                    } || match upper {
+                        .Included(hi) => hi < min_val,
+                        .Excluded(hi) => hi <= min_val,
+                        .Unbounded => false,
+                    }
+                    if pruned { return [] }
+                    let out: Vec<SegmentHit> = []
+                    for d in 0u32..max_doc {
+                        if sr.is_deleted(d) { continue }
+                        let di: u64 = d.to_u64()
+                        if di + 1u64 >= offsets.len() { continue }
+                        let a: u64 = offsets[di].to_u64()
+                        let b: u64 = offsets[di + 1u64].to_u64()
+                        let matched: bool = for k in a..b {
+                            if u64_in_bounds(values[k], lower, upper) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if matched {
+                            out.push(SegmentHit { doc_id: d, score: 1.0 })
+                        }
+                    }
+                    return out
+                }
+            }
+            if sr.inverted_index_pos(field) is .Some(ipos) {
+                let lo_b: StrBound = match lower {
+                    .Included(v) => .Included(encode_u64_term_key(v)),
+                    .Excluded(v) => .Excluded(encode_u64_term_key(v)),
+                    .Unbounded => .Unbounded,
+                }
+                let hi_b: StrBound = match upper {
+                    .Included(v) => .Included(encode_u64_term_key(v)),
+                    .Excluded(v) => .Excluded(encode_u64_term_key(v)),
+                    .Unbounded => .Unbounded,
+                }
+                let fidx = sr.inverted_indices[ipos]
+                let matching = fidx.terms_in_range(lo_b, hi_b)
+                let bs = BitSet.with_max_value(max_doc)
+                for te in matching {
+                    for p in fidx.decode_postings(te)? {
+                        let _ = bs.insert(p.doc_id)
+                    }
+                }
+                return bitset_to_const_hits(sr, bs, 1.0)
+            }
+            fail Error.new(.FieldNotFast, "field '${entry.name}' is neither fast nor indexed for U64 range query")
+        }
+        .F64 { lower, upper } => {
+            if sr.fast_column_pos(field) is .Some(fpos) {
+                if sr.fast_fields[fpos].column is .F64 { offsets, values, min_val, max_val, has_values } {
+                    if !has_values { return [] }
+                    let pruned: bool = match lower {
+                        .Included(lo) => lo > max_val,
+                        .Excluded(lo) => lo >= max_val,
+                        .Unbounded => false,
+                    } || match upper {
+                        .Included(hi) => hi < min_val,
+                        .Excluded(hi) => hi <= min_val,
+                        .Unbounded => false,
+                    }
+                    if pruned { return [] }
+                    let out: Vec<SegmentHit> = []
+                    for d in 0u32..max_doc {
+                        if sr.is_deleted(d) { continue }
+                        let di: u64 = d.to_u64()
+                        if di + 1u64 >= offsets.len() { continue }
+                        let a: u64 = offsets[di].to_u64()
+                        let b: u64 = offsets[di + 1u64].to_u64()
+                        let matched: bool = for k in a..b {
+                            if f64_in_bounds(values[k], lower, upper) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if matched {
+                            out.push(SegmentHit { doc_id: d, score: 1.0 })
+                        }
+                    }
+                    return out
+                }
+            }
+            if sr.inverted_index_pos(field) is .Some(ipos) {
+                let lo_b: StrBound = match lower {
+                    .Included(v) => .Included(encode_f64_term_key(v)),
+                    .Excluded(v) => .Excluded(encode_f64_term_key(v)),
+                    .Unbounded => .Unbounded,
+                }
+                let hi_b: StrBound = match upper {
+                    .Included(v) => .Included(encode_f64_term_key(v)),
+                    .Excluded(v) => .Excluded(encode_f64_term_key(v)),
+                    .Unbounded => .Unbounded,
+                }
+                let fidx = sr.inverted_indices[ipos]
+                let matching = fidx.terms_in_range(lo_b, hi_b)
+                let bs = BitSet.with_max_value(max_doc)
+                for te in matching {
+                    for p in fidx.decode_postings(te)? {
+                        let _ = bs.insert(p.doc_id)
+                    }
+                }
+                return bitset_to_const_hits(sr, bs, 1.0)
+            }
+            fail Error.new(.FieldNotFast, "field '${entry.name}' is neither fast nor indexed for F64 range query")
+        }
+        .Text { lower, upper } => {
+            let .Some(ipos) = sr.inverted_index_pos(field) else {
+                fail Error.new(.FieldNotIndexed, "field '${entry.name}' is not indexed for text range query")
+            }
+            let fidx = sr.inverted_indices[ipos]
+            let matching = fidx.terms_in_range(lower, upper)
+            let bs = BitSet.with_max_value(max_doc)
+            for te in matching {
+                for p in fidx.decode_postings(te)? {
+                    let _ = bs.insert(p.doc_id)
+                }
+            }
+            bitset_to_const_hits(sr, bs, 1.0)
+        }
+    }
+}
+
+/// Evaluates `PrefixQuery` via binary-searched prefix scan over the sorted term dictionary.
+priv fn eval_prefix_segment(s: Searcher, seg_idx: u64, field: Field, prefix: str) -> Vec<SegmentHit> fails { Error } {
+    let sr = s.segments[seg_idx]
+    let .Some(ipos) = sr.inverted_index_pos(field) else {
+        return []
+    }
+    let fidx = sr.inverted_indices[ipos]
+    let matching = fidx.terms_with_prefix(prefix)
+    if matching.is_empty() {
+        return []
+    }
+    let bs = BitSet.with_max_value(sr.max_doc())
+    for te in matching {
+        for p in fidx.decode_postings(te)? {
+            let _ = bs.insert(p.doc_id)
+        }
+    }
+    bitset_to_const_hits(sr, bs, 1.0)
+}
+
+/// Evaluates `FuzzyTermQuery` (distance 0..=2) over the sorted term dictionary.
+priv fn eval_fuzzy_segment(
+    s: Searcher,
+    seg_idx: u64,
+    field: Field,
+    term: str,
+    distance: u8,
+    transposition_cost_one: bool,
+    prefix: bool,
+) -> Vec<SegmentHit> fails { Error } {
+    if distance > 2u8 {
+        fail err_invalid_arg("FuzzyTermQuery distance must be <= 2, got $distance")
+    }
+    let sr = s.segments[seg_idx]
+    let .Some(ipos) = sr.inverted_index_pos(field) else {
+        return []
+    }
+    let fidx = sr.inverted_indices[ipos]
+    let bs = BitSet.with_max_value(sr.max_doc())
+    let cfg = FuzzyConfig { distance, transposition_cost_one, prefix }
+    for te in fidx.terms {
+        if fuzzy_term_matches(term, te.term, cfg) {
+            for p in fidx.decode_postings(te)? {
+                let _ = bs.insert(p.doc_id)
+            }
+        }
+    }
+    bitset_to_const_hits(sr, bs, 1.0)
+}
+
+/// Evaluates hierarchical `FacetQuery` (matching `facet` or any descendant).
+priv fn eval_facet_segment(s: Searcher, seg_idx: u64, field: Field, facet: Facet) -> Vec<SegmentHit> fails { Error } {
+    let sr = s.segments[seg_idx]
+    let max_doc = sr.max_doc()
+    if max_doc == 0u32 {
+        return []
+    }
+    if sr.fast_column_pos(field) is .Some(fpos) {
+        if sr.fast_fields[fpos].column is .Facet { dict, offsets, ords } {
+            let match_ord: Vec<bool> = Vec.with_capacity(dict.len())
+            let any_ord: bool = false
+            for df in dict {
+                let m = facet.is_prefix_or_equal(df)
+                if m { any_ord = true }
+                match_ord.push(m)
+            }
+            if !any_ord { return [] }
+            let out: Vec<SegmentHit> = []
+            for d in 0u32..max_doc {
+                if sr.is_deleted(d) { continue }
+                let di: u64 = d.to_u64()
+                if di + 1u64 >= offsets.len() { continue }
+                let a: u64 = offsets[di].to_u64()
+                let b: u64 = offsets[di + 1u64].to_u64()
+                let matched: bool = for k in a..b {
+                    let ord: u64 = ords[k].to_u64()
+                    if ord < match_ord.len() && match_ord[ord] {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if matched {
+                    out.push(SegmentHit { doc_id: d, score: 1.0 })
+                }
+            }
+            return out
+        }
+    }
+    if sr.inverted_index_pos(field) is .Some(ipos) {
+        let fidx = sr.inverted_indices[ipos]
+        let matching = fidx.terms_with_prefix(facet.encoded_str().to_owned())
+        let bs = BitSet.with_max_value(max_doc)
+        for te in matching {
+            let cand = Facet.from_encoded(te.term.clone())
+            if facet.is_prefix_or_equal(cand) {
+                for p in fidx.decode_postings(te)? {
+                    let _ = bs.insert(p.doc_id)
+                }
+            }
+        }
+        return bitset_to_const_hits(sr, bs, 1.0)
+    }
+    []
+}
+
+/// Evaluates nested `BooleanQuery` on segment `seg_idx`.
+priv fn eval_boolean_segment(
+    s: Searcher,
+    seg_idx: u64,
+    clauses: [BooleanClause],
+    min_should: u64,
+) -> Vec<SegmentHit> fails { Error } {
+    let sr = s.segments[seg_idx]
+    let max_doc = sr.max_doc()
+    if max_doc == 0u32 || clauses.is_empty() {
+        return []
+    }
+
+    let must_lists: Vec<Vec<SegmentHit>> = []
+    let should_lists: Vec<Vec<SegmentHit>> = []
+    let excluded = BitSet.with_max_value(max_doc)
+    let has_must: bool = false
+    let has_should: bool = false
+
+    for cl in clauses {
+        match cl.occur {
+            .Must => {
+                has_must = true
+                let hits = eval_query_segment(s, seg_idx, cl.query)?
+                if hits.is_empty() {
+                    return []
+                }
+                must_lists.push(move hits)
+            }
+            .Should => {
+                has_should = true
+                let hits = eval_query_segment(s, seg_idx, cl.query)?
+                should_lists.push(move hits)
+            }
+            .MustNot => {
+                let hits = eval_query_segment(s, seg_idx, cl.query)?
+                for h in hits {
+                    let _ = excluded.insert(h.doc_id)
+                }
+            }
+        }
+    }
+
+    // MustNot-only queries match nothing (matching Tantivy).
+    if !has_must && !has_should {
+        return []
+    }
+
+    if has_must {
+        // Intersect all Must lists, summing scores.
+        let acc = must_lists[0u64].clone()
+        let i: u64 = 1u64
+        while i < must_lists.len() {
+            acc = intersect_hits_sum(acc.view_of(), must_lists[i].view_of())
+            if acc.is_empty() {
+                return []
+            }
+            i += 1u64
+        }
+        acc = filter_excluded_hits(move acc, excluded)
+        if acc.is_empty() || !has_should {
+            return acc
+        }
+
+        // Accumulate Should scores & counts onto surviving Must docs.
+        let should_scores: Vec<f64> = Vec.filled(max_doc.to_u64(), 0.0)
+        let should_counts: Vec<u64> = Vec.filled(max_doc.to_u64(), 0u64)
+        for sl in should_lists {
+            for h in sl {
+                let idx: u64 = h.doc_id.to_u64()
+                should_scores[idx] += h.score
+                should_counts[idx] += 1u64
+            }
+        }
+        let out: Vec<SegmentHit> = Vec.with_capacity(acc.len())
+        for h in move acc {
+            let idx: u64 = h.doc_id.to_u64()
+            if should_counts[idx] >= min_should {
+                out.push(SegmentHit { doc_id: h.doc_id, score: h.score + should_scores[idx] })
+            }
+        }
+        return out
+    }
+
+    // Pure Should disjunction (optionally filtered by MustNot and min_should).
+    let req: u64 = if min_should == 0u64 { 1u64 } else { min_should }
+    let scores: Vec<f64> = Vec.filled(max_doc.to_u64(), 0.0)
+    let counts: Vec<u64> = Vec.filled(max_doc.to_u64(), 0u64)
+    for sl in should_lists {
+        for h in sl {
+            if !excluded.contains(h.doc_id) {
+                let idx: u64 = h.doc_id.to_u64()
+                scores[idx] += h.score
+                counts[idx] += 1u64
+            }
+        }
+    }
+    let out: Vec<SegmentHit> = []
+    for d in 0u32..max_doc {
+        let idx: u64 = d.to_u64()
+        if counts[idx] >= req && !sr.is_deleted(d) {
+            out.push(SegmentHit { doc_id: d, score: scores[idx] })
+        }
+    }
+    out
+}
+
+/// Evaluates `query` on a single segment `seg_idx`, returning live hits sorted ascending by `doc_id`.
+pub fn eval_query_segment(s: Searcher, seg_idx: u64, query: Query) -> Vec<SegmentHit> fails { Error } {
+    let sr = s.segments[seg_idx]
+    match query {
+        .All => {
+            let out: Vec<SegmentHit> = Vec.with_capacity(sr.num_docs().to_u64())
+            for d in 0u32..sr.max_doc() {
+                if !sr.is_deleted(d) {
+                    out.push(SegmentHit { doc_id: d, score: 1.0 })
+                }
+            }
+            out
+        }
+        .Empty => [],
+        .Term { term } => eval_term_segment(s, seg_idx, term)?,
+        .Phrase { field, terms, slop } => eval_phrase_segment(s, seg_idx, field, terms.view_of(), slop)?,
+        .Boolean { clauses, minimum_number_should_match } =>
+            eval_boolean_segment(s, seg_idx, clauses.view_of(), minimum_number_should_match)?,
+        .Range { field, spec } => eval_range_segment(s, seg_idx, field, spec)?,
+        .Prefix { field, prefix } => eval_prefix_segment(s, seg_idx, field, prefix)?,
+        .FuzzyTerm { field, term, distance, transposition_cost_one, prefix } =>
+            eval_fuzzy_segment(s, seg_idx, field, term, distance, transposition_cost_one, prefix)?,
+        .Boost { query: inner, boost } => {
+            let hits = eval_query_segment(s, seg_idx, inner.view())?
+            for h in mut hits {
+                h.score = h.score * boost
+            }
+            hits
+        }
+        .Facet { field, facet } => eval_facet_segment(s, seg_idx, field, facet)?,
+    }
+}
+
+/// Executes `query` across all segments and collects the top hits with [[TopDocs]].
+pub fn Searcher.search_top_docs(s: Searcher, query: Query, collector: TopDocs) -> Vec<ScoredDoc> fails { Error } {
+    let acc = TopDocsAccumulator.new(collector)
+    let seg_i: u64 = 0u64
+    while seg_i < s.segments.len() {
+        let hits = eval_query_segment(s, seg_i, query)?
+        let seg_ord: u32 = seg_i.to_u32()
+        for h in hits {
+            acc.collect(h.score, DocAddress { segment_ord: seg_ord, doc_id: h.doc_id })
+        }
+        seg_i += 1u64
+    }
+    acc.finish()
+}
+
+/// Executes `query` across all segments and returns the total number of matching live documents (`Count`).
+pub fn Searcher.search_count(s: Searcher, query: Query) -> u64 fails { Error } {
+    let total: u64 = 0u64
+    let seg_i: u64 = 0u64
+    while seg_i < s.segments.len() {
+        let hits = eval_query_segment(s, seg_i, query)?
+        total += hits.len()
+        seg_i += 1u64
+    }
+    total
+}
+
+/// Executes `query` across all segments and aggregates hierarchical facet counts via [[FacetCollector]].
+pub fn Searcher.search_facets(
+    s: Searcher,
+    query: Query,
+    collector: FacetCollector,
+) -> FacetCounts fails { Error } {
+    let entry = s.schema.get_field_entry(collector.field)?
+    if !(entry.field_type is .Facet(_)) {
+        fail err_schema("FacetCollector requires a Facet field, got '${entry.name}'")
+    }
+    let counts = FacetCounts.new()
+    let seg_i: u64 = 0u64
+    while seg_i < s.segments.len() {
+        let hits = eval_query_segment(s, seg_i, query)?
+        let sr = s.segments[seg_i]
+        for h in hits {
+            let doc_facets = sr.fast_facet_values(collector.field, h.doc_id)
+            counts.collect_doc(collector.roots.view_of(), doc_facets.view_of())
+        }
+        seg_i += 1u64
+    }
+    counts
+}
+
+/// Explains the BM25 / query score for a specific matching document (`addr`), or returns `.None`
+/// if `addr` does not match `query`.
+pub fn Searcher.explain(s: Searcher, query: Query, addr: DocAddress) -> Option<Explanation> fails { Error } {
+    let seg_i: u64 = addr.segment_ord.to_u64()
+    if seg_i >= s.segments.len() {
+        return .None
+    }
+    let sr = s.segments[seg_i]
+    if !sr.is_alive(addr.doc_id) {
+        return .None
+    }
+    match query {
+        .Term { term } => {
+            let .Some(ipos) = sr.inverted_index_pos(term.field) else { return .None }
+            let postings = sr.inverted_indices[ipos].postings_for_term(term.key)?
+            for p in postings {
+                if p.doc_id == addr.doc_id {
+                    let w = Bm25Weight.for_one_term(
+                        s.doc_freq(term),
+                        s.total_num_docs(),
+                        s.average_fieldnorm(term.field),
+                    )
+                    return .Some(w.explain(sr.fieldnorm_id(term.field, addr.doc_id), p.term_freq))
+                }
+            }
+            .None
+        }
+        _ => {
+            let hits = eval_query_segment(s, seg_i, query)?
+            for h in hits {
+                if h.doc_id == addr.doc_id {
+                    return .Some(Explanation.new("Query match score", h.score))
+                }
+            }
+            .None
+        }
+    }
+}

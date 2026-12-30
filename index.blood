@@ -1,0 +1,931 @@
+/// `Index`, `IndexWriter`, segment building, transactional `commit()`, tombstone `delete_term()`,
+/// and `merge_segments()` compacting tombstones across segments.
+namespace tantivy
+
+/// Gap added between positions of separate values of the same multi-valued text field.
+priv const MULTI_VALUE_POSITION_GAP: u32 = 2u32
+
+/// Handle to a full-text search index backed by `service Directory`.
+pub struct Index {
+    priv schema: Schema
+    priv tokenizers: TokenizerManager
+}
+
+/// Creates a brand-new empty index with `schema` in the active [[Directory]].
+///
+/// Fails with `ErrorKind.DirectoryAlreadyExists` if `meta.bin` already exists.
+pub fn Index.create(move schema: Schema) -> Index needs { Directory } fails { Error } {
+    if Directory.exists(INDEX_META_PATH) {
+        fail Error.new(.DirectoryAlreadyExists, "index already exists in directory")
+    }
+    let meta = IndexMeta {
+        schema: schema.clone(),
+        next_segment_id: 1u64,
+        segments: [],
+        opstamp: 0u64,
+    }
+    meta.save()?
+    Index { schema, tokenizers: TokenizerManager.default() }
+}
+
+/// Opens an existing index from `meta.bin` in the active [[Directory]] (e.g. after reloading bytes).
+pub fn Index.open() -> Index needs { Directory } fails { Error } {
+    let meta = IndexMeta.load()?
+    Index { schema: meta.schema, tokenizers: TokenizerManager.default() }
+}
+
+/// Opens an existing index if `meta.bin` exists, otherwise creates a new one with `schema`.
+pub fn Index.open_or_create(move schema: Schema) -> Index needs { Directory } fails { Error } {
+    if Directory.exists(INDEX_META_PATH) {
+        Index.open()?
+    } else {
+        Index.create(move schema)?
+    }
+}
+
+/// Returns a cloned copy of the index [[Schema]].
+pub fn Index.schema(index: Index) -> Schema {
+    index.schema.clone()
+}
+
+/// Borrows the index [[Schema]] without copying.
+pub fn Index.schema_view(index: Index) -> view Schema {
+    index.schema
+}
+
+/// Returns a cloned copy of the [[TokenizerManager]].
+pub fn Index.tokenizers(index: Index) -> TokenizerManager {
+    index.tokenizers.clone()
+}
+
+/// Registers (or replaces) a named [[TextAnalyzer]] on `index`.
+pub fn Index.register_tokenizer(mut index: Index, move name: str, move analyzer: TextAnalyzer) {
+    index.tokenizers.register(move name, move analyzer)
+}
+
+/// Creates a new [[IndexWriter]] bound to `index`'s schema and tokenizers.
+pub fn Index.writer(index: Index) -> IndexWriter {
+    IndexWriter {
+        schema: index.schema.clone(),
+        tokenizers: index.tokenizers.clone(),
+        pending_docs: [],
+        pending_deletes: [],
+        next_op: 1u64,
+    }
+}
+
+/// Pending delete operation tagged with the document buffer watermark at the time it was issued.
+priv struct PendingDelete {
+    priv term: Term
+    priv cutoff_doc_idx: u32
+}
+
+/// Buffered writer that stages documents and deletions, flushes immutable segments on `commit()`,
+/// and compacts tombstones on `merge_segments()`.
+pub struct IndexWriter {
+    priv schema: Schema
+    priv tokenizers: TokenizerManager
+    priv pending_docs: Vec<Document>
+    priv pending_deletes: Vec<PendingDelete>
+    priv next_op: u64
+}
+
+priv fn validate_doc_against_schema(doc: Document, schema: Schema) fails { Error } {
+    for fv in doc.field_values {
+        let entry = schema.get_field_entry(fv.field)?
+        let ok: bool = match entry.field_type {
+            .Text(_) => fv.value is .Str(_),
+            .String(_) => fv.value is .Str(_),
+            .I64(_) => fv.value is .I64(_),
+            .U64(_) => fv.value is .U64(_),
+            .F64(_) => fv.value is .F64(_),
+            .Bool(_) => fv.value is .Bool(_),
+            .Facet(_) => fv.value is .Facet(_),
+        }
+        if !ok {
+            fail err_schema("value type mismatch for field '${entry.name}'")
+        }
+    }
+}
+
+/// Stages `doc` for inclusion in the next committed segment, validating field types against the schema.
+pub fn IndexWriter.add_document(mut writer: IndexWriter, move doc: Document) -> u64 fails { Error } {
+    validate_doc_against_schema(doc, writer.schema)?
+    writer.pending_docs.push(move doc)
+    let op = writer.next_op
+    writer.next_op += 1u64
+    op
+}
+
+/// Stages deletion of all documents matching `term` that were added prior to this call.
+pub fn IndexWriter.delete_term(mut writer: IndexWriter, move term: Term) -> u64 {
+    let cutoff: u32 = writer.pending_docs.len().to_u32()
+    writer.pending_deletes.push(PendingDelete { term, cutoff_doc_idx: cutoff })
+    let op = writer.next_op
+    writer.next_op += 1u64
+    op
+}
+
+/// Discards all uncommitted staged documents and deletions.
+pub fn IndexWriter.rollback(mut writer: IndexWriter) {
+    writer.pending_docs.clear()
+    writer.pending_deletes.clear()
+}
+
+/// Mutable in-memory accumulator for one indexed field during segment construction.
+priv struct FieldIndexBuilder {
+    priv field: Field
+    priv record_option: IndexRecordOption
+    priv total_num_tokens: u64
+    priv doc_token_counts: Vec<u32>
+    priv postings_map: std.SecureMap<str, Vec<Posting>>
+}
+
+priv fn FieldIndexBuilder.new(field: Field, record_option: IndexRecordOption) -> FieldIndexBuilder {
+    FieldIndexBuilder {
+        field,
+        record_option,
+        total_num_tokens: 0u64,
+        doc_token_counts: [],
+        postings_map: std.SecureMap.with_key<str, Vec<Posting>>(deterministic_sip_key()),
+    }
+}
+
+priv fn FieldIndexBuilder.add_term_occurrence(
+    mut b: FieldIndexBuilder,
+    term_key: str,
+    doc_id: u32,
+    pos: u32,
+) {
+    let record_pos: bool = b.record_option.has_positions()
+    let record_freq: bool = b.record_option.has_freq()
+    let found_existing: bool = b.postings_map.contains(term_key)
+    if found_existing {
+        let .Some(list) = b.postings_map.remove(term_key) else { return }
+        let n = list.len()
+        if n > 0u64 && list[n - 1u64].doc_id == doc_id {
+            if record_freq {
+                list[n - 1u64].term_freq += 1u32
+            }
+            if record_pos {
+                list[n - 1u64].positions.push(pos)
+            }
+        } else {
+            let positions: Vec<u32> = if record_pos { [pos] } else { [] }
+            list.push(Posting { doc_id, term_freq: 1u32, positions })
+        }
+        b.postings_map.insert(term_key.clone(), move list)
+    } else {
+        let positions: Vec<u32> = if record_pos { [pos] } else { [] }
+        let list: Vec<Posting> = [Posting { doc_id, term_freq: 1u32, positions }]
+        b.postings_map.insert(term_key.clone(), move list)
+    }
+}
+
+priv fn FieldIndexBuilder.finish(move b: FieldIndexBuilder) -> FieldInvertedIndex {
+    let keys: Vec<str> = Vec.with_capacity(b.postings_map.len())
+    for k in b.postings_map.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let terms: Vec<TermDictEntry> = Vec.with_capacity(keys.len())
+    let blob = std.bytes.Bytes.new()
+    for term in move keys {
+        let .Some(postings) = b.postings_map.remove(term) else { continue }
+        let doc_freq: u32 = postings.len().to_u32()
+        let (off, byte_len) = encode_posting_list(postings.view_of(), b.record_option, mut blob)
+        terms.push(TermDictEntry {
+            term,
+            doc_freq,
+            posting_offset: off,
+            posting_len: byte_len,
+        })
+    }
+    FieldInvertedIndex {
+        field: b.field,
+        record_option: b.record_option,
+        total_num_tokens: b.total_num_tokens,
+        doc_token_counts: b.doc_token_counts,
+        terms,
+        postings_blob: blob.into_vec(),
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FastColumnKind {
+    I64
+    U64
+    F64
+    Bool
+    Str
+    Facet
+}
+
+priv struct FieldFastBuilder {
+    priv field: Field
+    priv kind: FastColumnKind
+    priv offsets: Vec<u32>
+    priv i64s: Vec<i64>
+    priv u64s: Vec<u64>
+    priv f64s: Vec<f64>
+    priv bools: Vec<u8>
+    priv strs: Vec<str>
+    priv facets: Vec<Facet>
+    priv min_i64: i64
+    priv max_i64: i64
+    priv min_u64: u64
+    priv max_u64: u64
+    priv min_f64: f64
+    priv max_f64: f64
+    priv has_values: bool
+}
+
+priv fn new_fast_builder(entry: FieldEntry) -> FieldFastBuilder {
+    let kind: FastColumnKind = match entry.field_type {
+        .Text(_) | .String(_) => .Str,
+        .I64(_) => .I64,
+        .U64(_) => .U64,
+        .F64(_) => .F64,
+        .Bool(_) => .Bool,
+        .Facet(_) => .Facet,
+    }
+    FieldFastBuilder {
+        field: entry.field,
+        kind,
+        offsets: [0u32],
+        i64s: [],
+        u64s: [],
+        f64s: [],
+        bools: [],
+        strs: [],
+        facets: [],
+        min_i64: 0i64,
+        max_i64: 0i64,
+        min_u64: 0u64,
+        max_u64: 0u64,
+        min_f64: 0.0,
+        max_f64: 0.0,
+        has_values: false,
+    }
+}
+
+priv fn build_facet_column(move raw_values: Vec<Facet>, move offsets: Vec<u32>) -> FastColumn {
+    let unique: Vec<Facet> = []
+    let seen = std.SecureMap.with_key<str, u32>(deterministic_sip_key())
+    for f in raw_values {
+        if !seen.contains(f.encoded_str()) {
+            seen.insert(f.encoded_str().to_owned(), 0u32)
+            unique.push(f.clone())
+        }
+    }
+    unique.sort()
+    let enc_to_ord = std.SecureMap.with_key<str, u32>(deterministic_sip_key())
+    let idx: u32 = 0u32
+    for f in unique {
+        enc_to_ord.insert(f.encoded_str().to_owned(), idx)
+        idx += 1u32
+    }
+    let ords: Vec<u32> = Vec.with_capacity(raw_values.len())
+    for f in raw_values {
+        let ord: u32 = match enc_to_ord.get_view(f.encoded_str()) {
+            .Some(v) => v,
+            .None => 0u32,
+        }
+        ords.push(ord)
+    }
+    FastColumn.Facet { dict: unique, offsets, ords }
+}
+
+priv fn finish_fast_builder(move fb: FieldFastBuilder) -> FieldFastColumn {
+    let col: FastColumn = match fb.kind {
+        .I64 => FastColumn.I64 {
+            offsets: fb.offsets,
+            values: fb.i64s,
+            min_val: fb.min_i64,
+            max_val: fb.max_i64,
+            has_values: fb.has_values,
+        },
+        .U64 => FastColumn.U64 {
+            offsets: fb.offsets,
+            values: fb.u64s,
+            min_val: fb.min_u64,
+            max_val: fb.max_u64,
+            has_values: fb.has_values,
+        },
+        .F64 => FastColumn.F64 {
+            offsets: fb.offsets,
+            values: fb.f64s,
+            min_val: fb.min_f64,
+            max_val: fb.max_f64,
+            has_values: fb.has_values,
+        },
+        .Bool => FastColumn.Bool { offsets: fb.offsets, values: fb.bools },
+        .Str => FastColumn.Str { offsets: fb.offsets, values: fb.strs },
+        .Facet => build_facet_column(move fb.facets, move fb.offsets),
+    }
+    FieldFastColumn { field: fb.field, column: col }
+}
+
+priv fn build_and_write_segment(
+    segment_id: u64,
+    docs: [Document],
+    schema: Schema,
+    tokenizers: TokenizerManager,
+) -> SegmentMeta needs { Directory } fails { Error } {
+    let max_doc: u32 = docs.len().to_u32()
+    // Pre-allocate builders per schema field.
+    let idx_builders: Vec<FieldIndexBuilder> = []
+    let idx_pos_by_field: Vec<i64> = Vec.filled(schema.num_fields(), -1i64)
+    let fnm_cols: Vec<FieldNormColumn> = []
+    let fnm_pos_by_field: Vec<i64> = Vec.filled(schema.num_fields(), -1i64)
+    let fast_builders: Vec<FieldFastBuilder> = []
+    let fast_pos_by_field: Vec<i64> = Vec.filled(schema.num_fields(), -1i64)
+
+    for entry in schema.fields() {
+        let fid_u64: u64 = entry.field.id.to_u64()
+        if entry.index_record_option() is .Some(rec_opt) {
+            idx_pos_by_field[fid_u64] = idx_builders.len().to_i64()
+            idx_builders.push(FieldIndexBuilder.new(entry.field, rec_opt))
+        }
+        if entry.has_fieldnorms() {
+            fnm_pos_by_field[fid_u64] = fnm_cols.len().to_i64()
+            fnm_cols.push(FieldNormColumn { field: entry.field, norms: Vec.filled(max_doc.to_u64(), 0u8) })
+        }
+        if entry.is_fast() {
+            fast_pos_by_field[fid_u64] = fast_builders.len().to_i64()
+            fast_builders.push(new_fast_builder(entry))
+        }
+    }
+
+    let store_offsets: Vec<u64> = Vec.with_capacity(max_doc.to_u64() + 1u64)
+    store_offsets.push(0u64)
+    let store_blob = std.bytes.Bytes.new()
+
+    // Process each document.
+    let doc_id: u32 = 0u32
+    for doc in docs {
+        let stored_doc = Document.new()
+        let field_token_counts: Vec<u32> = Vec.filled(schema.num_fields(), 0u32)
+        let field_next_pos: Vec<u32> = Vec.filled(schema.num_fields(), 0u32)
+        let field_seen_val: Vec<bool> = Vec.filled(schema.num_fields(), false)
+
+        for fv in doc.field_values {
+            let entry = schema.get_field_entry(fv.field)?
+            let fid_u64: u64 = fv.field.id.to_u64()
+
+            if entry.is_stored() {
+                stored_doc.field_values.push(fv.clone())
+            }
+
+            // Inverted indexing.
+            let ipos: i64 = idx_pos_by_field[fid_u64]
+            if ipos >= 0i64 {
+                let ib_idx: u64 = ipos.to_u64()
+                match entry.field_type {
+                    .Text(opts) | .String(opts) => {
+                        if opts.indexing is .Some(tidx) {
+                            if fv.value is .Str(text) {
+                                let analyzer = tokenizers.get(tidx.tokenizer)?
+                                let toks = analyzer.tokenize(text)
+                                let base_pos: u32 = if field_seen_val[fid_u64] {
+                                    field_next_pos[fid_u64]
+                                } else {
+                                    0u32
+                                }
+                                let max_pos: u32 = base_pos
+                                let tok_count: u32 = 0u32
+                                for tok in toks {
+                                    let p: u32 = base_pos + tok.position
+                                    if p > max_pos { max_pos = p }
+                                    idx_builders[ib_idx].add_term_occurrence(tok.text, doc_id, p)
+                                    tok_count += 1u32
+                                }
+                                if tok_count > 0u32 {
+                                    field_token_counts[fid_u64] += tok_count
+                                    field_next_pos[fid_u64] = max_pos + MULTI_VALUE_POSITION_GAP
+                                    field_seen_val[fid_u64] = true
+                                }
+                            }
+                        }
+                    }
+                    .I64(_) => {
+                        if fv.value is .I64(v) {
+                            idx_builders[ib_idx].add_term_occurrence(encode_i64_term_key(v), doc_id, 0u32)
+                            field_token_counts[fid_u64] += 1u32
+                        }
+                    }
+                    .U64(_) => {
+                        if fv.value is .U64(v) {
+                            idx_builders[ib_idx].add_term_occurrence(encode_u64_term_key(v), doc_id, 0u32)
+                            field_token_counts[fid_u64] += 1u32
+                        }
+                    }
+                    .F64(_) => {
+                        if fv.value is .F64(v) {
+                            idx_builders[ib_idx].add_term_occurrence(encode_f64_term_key(v), doc_id, 0u32)
+                            field_token_counts[fid_u64] += 1u32
+                        }
+                    }
+                    .Bool(_) => {
+                        if fv.value is .Bool(v) {
+                            idx_builders[ib_idx].add_term_occurrence(encode_bool_term_key(v), doc_id, 0u32)
+                            field_token_counts[fid_u64] += 1u32
+                        }
+                    }
+                    .Facet(_) => {
+                        if fv.value is .Facet(f) {
+                            idx_builders[ib_idx].add_term_occurrence(f.encoded_str().to_owned(), doc_id, 0u32)
+                            field_token_counts[fid_u64] += 1u32
+                        }
+                    }
+                }
+            }
+
+            // Columnar fast-field values.
+            let fpos: i64 = fast_pos_by_field[fid_u64]
+            if fpos >= 0i64 {
+                let fb_idx: u64 = fpos.to_u64()
+                append_fast_value(mut fast_builders[fb_idx], fv.value)
+            }
+        }
+
+        // Finalize per-doc token counts, fieldnorms, fast-field offsets, and doc store entry.
+        for entry in schema.fields() {
+            let fid_u64: u64 = entry.field.id.to_u64()
+            let tc: u32 = field_token_counts[fid_u64]
+            let ipos: i64 = idx_pos_by_field[fid_u64]
+            if ipos >= 0i64 {
+                let ib_idx: u64 = ipos.to_u64()
+                idx_builders[ib_idx].doc_token_counts.push(tc)
+                idx_builders[ib_idx].total_num_tokens += tc.to_u64()
+            }
+            let npos: i64 = fnm_pos_by_field[fid_u64]
+            if npos >= 0i64 {
+                fnm_cols[npos.to_u64()].norms[doc_id.to_u64()] = fieldnorm_to_id(tc)
+            }
+            let fpos: i64 = fast_pos_by_field[fid_u64]
+            if fpos >= 0i64 {
+                close_fast_doc_offset(mut fast_builders[fpos.to_u64()])
+            }
+        }
+
+        stored_doc.encode(mut store_blob)
+        store_offsets.push(store_blob.len())
+        doc_id += 1u32
+    }
+
+    // Finish builders and write immutable segment files.
+    let finished_indices: Vec<FieldInvertedIndex> = Vec.with_capacity(idx_builders.len())
+    for ib in move idx_builders {
+        finished_indices.push(ib.finish())
+    }
+    let finished_fast: Vec<FieldFastColumn> = Vec.with_capacity(fast_builders.len())
+    for fb in move fast_builders {
+        finished_fast.push(finish_fast_builder(move fb))
+    }
+
+    let idx_bytes = encode_inverted_indices(finished_indices.view_of())
+    let fnm_bytes = encode_fieldnorms(fnm_cols.view_of())
+    let store_bytes = encode_doc_store(DocStore { offsets: store_offsets, blob: store_blob.into_vec() })
+    let fast_bytes = encode_fast_fields(finished_fast.view_of())
+
+    Directory.write_file(seg_idx_path(segment_id), idx_bytes.view_of())?
+    Directory.write_file(seg_fnm_path(segment_id), fnm_bytes.view_of())?
+    Directory.write_file(seg_store_path(segment_id), store_bytes.view_of())?
+    Directory.write_file(seg_fast_path(segment_id), fast_bytes.view_of())?
+
+    SegmentMeta { id: segment_id, max_doc, num_deleted: 0u32, delete_gen: 0u64 }
+}
+
+priv fn append_fast_value(mut fb: FieldFastBuilder, val: Value) {
+    match fb.kind {
+        .I64 => {
+            if val is .I64(v) {
+                if !fb.has_values {
+                    fb.min_i64 = v
+                    fb.max_i64 = v
+                    fb.has_values = true
+                } else {
+                    if v < fb.min_i64 { fb.min_i64 = v }
+                    if v > fb.max_i64 { fb.max_i64 = v }
+                }
+                fb.i64s.push(v)
+            }
+        }
+        .U64 => {
+            if val is .U64(v) {
+                if !fb.has_values {
+                    fb.min_u64 = v
+                    fb.max_u64 = v
+                    fb.has_values = true
+                } else {
+                    if v < fb.min_u64 { fb.min_u64 = v }
+                    if v > fb.max_u64 { fb.max_u64 = v }
+                }
+                fb.u64s.push(v)
+            }
+        }
+        .F64 => {
+            if val is .F64(v) {
+                if !fb.has_values {
+                    fb.min_f64 = v
+                    fb.max_f64 = v
+                    fb.has_values = true
+                } else {
+                    if v < fb.min_f64 { fb.min_f64 = v }
+                    if v > fb.max_f64 { fb.max_f64 = v }
+                }
+                fb.f64s.push(v)
+            }
+        }
+        .Bool => {
+            if val is .Bool(v) {
+                fb.bools.push(if v { 1u8 } else { 0u8 })
+            }
+        }
+        .Str => {
+            if val is .Str(s) {
+                fb.strs.push(s.clone())
+            }
+        }
+        .Facet => {
+            if val is .Facet(f) {
+                fb.facets.push(f.clone())
+            }
+        }
+    }
+}
+
+priv fn close_fast_doc_offset(mut fb: FieldFastBuilder) {
+    let len_now: u32 = match fb.kind {
+        .I64 => fb.i64s.len().to_u32(),
+        .U64 => fb.u64s.len().to_u32(),
+        .F64 => fb.f64s.len().to_u32(),
+        .Bool => fb.bools.len().to_u32(),
+        .Str => fb.strs.len().to_u32(),
+        .Facet => fb.facets.len().to_u32(),
+    }
+    fb.offsets.push(len_now)
+}
+
+/// Applies `deletes` to a segment's inverted index and writes a new `.del.<gen>` file if modified.
+priv fn apply_deletes_to_segment(
+    mut seg_meta: SegmentMeta,
+    deletes: [PendingDelete],
+    apply_cutoff: bool,
+) needs { Directory } fails { Error } {
+    if deletes.is_empty() || seg_meta.max_doc == 0u32 {
+        return
+    }
+    let idx_bytes = Directory.read_file(seg_idx_path(seg_meta.id))?
+    let indices = decode_inverted_indices(idx_bytes.view_of())?
+    let bs = if seg_meta.delete_gen > 0u64 {
+        let old_del = Directory.read_file(seg_del_path(seg_meta.id, seg_meta.delete_gen))?
+        decode_delete_bitset(old_del.view_of())?
+    } else {
+        BitSet.with_max_value(seg_meta.max_doc)
+    }
+
+    let changed: bool = false
+    for del in deletes {
+        for fidx in indices {
+            if fidx.field == del.term.field {
+                let postings = fidx.postings_for_term(del.term.key)?
+                for p in postings {
+                    if !apply_cutoff || p.doc_id < del.cutoff_doc_idx {
+                        if bs.insert(p.doc_id) {
+                            changed = true
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    if changed {
+        let old_gen = seg_meta.delete_gen
+        let new_gen = old_gen + 1u64
+        let encoded_del = encode_delete_bitset(bs)
+        Directory.write_file(seg_del_path(seg_meta.id, new_gen), encoded_del.view_of())?
+        if old_gen > 0u64 && Directory.exists(seg_del_path(seg_meta.id, old_gen)) {
+            Directory.delete_file(seg_del_path(seg_meta.id, old_gen))?
+        }
+        seg_meta.delete_gen = new_gen
+        seg_meta.num_deleted = bs.len()
+    }
+}
+
+/// Flushes staged documents into a new immutable segment, applies staged `delete_term` tombstones
+/// in opstamp order, and atomically commits `meta.bin` to [[Directory]].
+pub fn IndexWriter.commit(mut writer: IndexWriter) -> u64 needs { Directory } fails { Error } {
+    let meta = IndexMeta.load()?
+    let has_new_docs: bool = !writer.pending_docs.is_empty()
+    let has_deletes: bool = !writer.pending_deletes.is_empty()
+
+    if !has_new_docs && !has_deletes {
+        return meta.opstamp
+    }
+
+    // 1. Apply staged deletes to all previously committed segments.
+    if has_deletes {
+        for seg in mut meta.segments {
+            apply_deletes_to_segment(mut seg, writer.pending_deletes.view_of(), false)?
+        }
+    }
+
+    // 2. Flush buffered documents into a new immutable segment (if any), and apply deletes
+    //    whose opstamp came after those docs.
+    if has_new_docs {
+        let seg_id = meta.next_segment_id
+        meta.next_segment_id += 1u64
+        let new_seg = build_and_write_segment(
+            seg_id,
+            writer.pending_docs.view_of(),
+            writer.schema,
+            writer.tokenizers,
+        )?
+        if has_deletes {
+            apply_deletes_to_segment(mut new_seg, writer.pending_deletes.view_of(), true)?
+        }
+        meta.segments.push(new_seg)
+    }
+
+    meta.opstamp += 1u64
+    meta.save()?
+    writer.pending_docs.clear()
+    writer.pending_deletes.clear()
+    meta.opstamp
+}
+
+priv fn delete_segment_files(seg: SegmentMeta) needs { Directory } fails { Error } {
+    let p_idx = seg_idx_path(seg.id)
+    if Directory.exists(p_idx) { Directory.delete_file(p_idx)? }
+    let p_fnm = seg_fnm_path(seg.id)
+    if Directory.exists(p_fnm) { Directory.delete_file(p_fnm)? }
+    let p_store = seg_store_path(seg.id)
+    if Directory.exists(p_store) { Directory.delete_file(p_store)? }
+    let p_fast = seg_fast_path(seg.id)
+    if Directory.exists(p_fast) { Directory.delete_file(p_fast)? }
+    if seg.delete_gen > 0u64 {
+        let p_del = seg_del_path(seg.id, seg.delete_gen)
+        if Directory.exists(p_del) { Directory.delete_file(p_del)? }
+    }
+}
+
+/// Merges all committed segments into one compacted segment, stripping all deleted tombstones
+/// across inverted indices, fieldnorms, doc store, and columnar fast fields (preserving
+/// non-stored indexed and fast fields). Obsolete segment files are removed from [[Directory]].
+pub fn IndexWriter.merge_segments(mut writer: IndexWriter) -> Option<SegmentMeta> needs { Directory } fails { Error } {
+    let meta = IndexMeta.load()?
+    if meta.segments.is_empty() {
+        return .None
+    }
+    let _ = writer.next_op
+
+    let readers: Vec<SegmentReader> = Vec.with_capacity(meta.segments.len())
+    for seg_meta in meta.segments {
+        readers.push(SegmentReader.open(seg_meta)?)
+    }
+
+    // Build dense doc_id remap tables skipping tombstones.
+    let remap: Vec<Vec<u32>> = Vec.with_capacity(readers.len())
+    let total_alive: u32 = 0u32
+    for sr in readers {
+        let m: Vec<u32> = Vec.with_capacity(sr.meta.max_doc.to_u64())
+        for d in 0u32..sr.meta.max_doc {
+            if sr.is_deleted(d) {
+                m.push(std.u32.MAX)
+            } else {
+                m.push(total_alive)
+                total_alive += 1u32
+            }
+        }
+        remap.push(move m)
+    }
+
+    let old_segments = meta.segments.clone()
+
+    // If every document was deleted, drop all segments cleanly.
+    if total_alive == 0u32 {
+        meta.segments = []
+        meta.opstamp += 1u64
+        meta.save()?
+        for old_seg in old_segments {
+            delete_segment_files(old_seg)?
+        }
+        return .None
+    }
+
+    let new_seg_id = meta.next_segment_id
+    meta.next_segment_id += 1u64
+
+    // 1. Merge inverted indices per indexed field directly from source segments.
+    let merged_indices: Vec<FieldInvertedIndex> = []
+    for entry in meta.schema.fields() {
+        if entry.index_record_option() is .Some(rec_opt) {
+            let pmap = std.SecureMap.with_key<str, Vec<Posting>>(deterministic_sip_key())
+            let doc_token_counts: Vec<u32> = Vec.with_capacity(total_alive.to_u64())
+            let total_tokens: u64 = 0u64
+
+            let seg_i: u64 = 0u64
+            while seg_i < readers.len() {
+                let sr_pos = readers[seg_i].inverted_index_pos(entry.field)
+                match sr_pos {
+                    .Some(ipos) => {
+                        let fidx = readers[seg_i].inverted_indices[ipos]
+                        for d in 0u32..readers[seg_i].meta.max_doc {
+                            if remap[seg_i][d.to_u64()] != std.u32.MAX {
+                                let tc: u32 = if d.to_u64() < fidx.doc_token_counts.len() {
+                                    fidx.doc_token_counts[d.to_u64()]
+                                } else {
+                                    0u32
+                                }
+                                doc_token_counts.push(tc)
+                                total_tokens += tc.to_u64()
+                            }
+                        }
+                        for te in fidx.terms {
+                            let src_postings = fidx.decode_postings(te)?
+                            let kept: Vec<Posting> = []
+                            for p in move src_postings {
+                                let new_id = remap[seg_i][p.doc_id.to_u64()]
+                                if new_id != std.u32.MAX {
+                                    kept.push(Posting {
+                                        doc_id: new_id,
+                                        term_freq: p.term_freq,
+                                        positions: p.positions,
+                                    })
+                                }
+                            }
+                            if !kept.is_empty() {
+                                if pmap.contains(te.term) {
+                                    let .Some(existing) = pmap.remove(te.term) else { continue }
+                                    for kp in move kept { existing.push(move kp) }
+                                    pmap.insert(te.term.clone(), move existing)
+                                } else {
+                                    pmap.insert(te.term.clone(), move kept)
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        for d in 0u32..readers[seg_i].meta.max_doc {
+                            if remap[seg_i][d.to_u64()] != std.u32.MAX {
+                                doc_token_counts.push(0u32)
+                            }
+                        }
+                    }
+                }
+                seg_i += 1u64
+            }
+
+            let sorted_terms: Vec<str> = Vec.with_capacity(pmap.len())
+            for k in pmap.keys_view() {
+                sorted_terms.push(k.clone())
+            }
+            sorted_terms.sort()
+            let dict: Vec<TermDictEntry> = Vec.with_capacity(sorted_terms.len())
+            let blob = std.bytes.Bytes.new()
+            for term in move sorted_terms {
+                let .Some(ps) = pmap.remove(term) else { continue }
+                let df: u32 = ps.len().to_u32()
+                let (off, blen) = encode_posting_list(ps.view_of(), rec_opt, mut blob)
+                dict.push(TermDictEntry {
+                    term,
+                    doc_freq: df,
+                    posting_offset: off,
+                    posting_len: blen,
+                })
+            }
+            merged_indices.push(FieldInvertedIndex {
+                field: entry.field,
+                record_option: rec_opt,
+                total_num_tokens: total_tokens,
+                doc_token_counts,
+                terms: dict,
+                postings_blob: blob.into_vec(),
+            })
+        }
+    }
+
+    // 2. Merge fieldnorms directly.
+    let merged_fnm: Vec<FieldNormColumn> = []
+    for entry in meta.schema.fields() {
+        if entry.has_fieldnorms() {
+            let norms: Vec<u8> = Vec.with_capacity(total_alive.to_u64())
+            let seg_i: u64 = 0u64
+            while seg_i < readers.len() {
+                for d in 0u32..readers[seg_i].meta.max_doc {
+                    if remap[seg_i][d.to_u64()] != std.u32.MAX {
+                        norms.push(readers[seg_i].fieldnorm_id(entry.field, d))
+                    }
+                }
+                seg_i += 1u64
+            }
+            merged_fnm.push(FieldNormColumn { field: entry.field, norms })
+        }
+    }
+
+    // 3. Merge doc store raw bytes for live docs.
+    let merged_offsets: Vec<u64> = Vec.with_capacity(total_alive.to_u64() + 1u64)
+    merged_offsets.push(0u64)
+    let merged_store_blob = std.bytes.Bytes.new()
+    let seg_j: u64 = 0u64
+    while seg_j < readers.len() {
+        for d in 0u32..readers[seg_j].meta.max_doc {
+            if remap[seg_j][d.to_u64()] != std.u32.MAX {
+                let raw = readers[seg_j].doc_store.raw_doc_bytes(d)?
+                merged_store_blob.push_bytes(raw)
+                merged_offsets.push(merged_store_blob.len())
+            }
+        }
+        seg_j += 1u64
+    }
+
+    // 4. Merge columnar fast fields directly.
+    let merged_fast: Vec<FieldFastColumn> = []
+    for entry in meta.schema.fields() {
+        if entry.is_fast() {
+            let fb = new_fast_builder(entry)
+            let seg_k: u64 = 0u64
+            while seg_k < readers.len() {
+                for d in 0u32..readers[seg_k].meta.max_doc {
+                    if remap[seg_k][d.to_u64()] != std.u32.MAX {
+                        match entry.field_type {
+                            .I64(_) => {
+                                for v in readers[seg_k].fast_i64_values(entry.field, d) {
+                                    append_fast_value(mut fb, .I64(v))
+                                }
+                            }
+                            .U64(_) => {
+                                for v in readers[seg_k].fast_u64_values(entry.field, d) {
+                                    append_fast_value(mut fb, .U64(v))
+                                }
+                            }
+                            .F64(_) => {
+                                for v in readers[seg_k].fast_f64_values(entry.field, d) {
+                                    append_fast_value(mut fb, .F64(v))
+                                }
+                            }
+                            .Bool(_) => {
+                                for v in readers[seg_k].fast_bool_values(entry.field, d) {
+                                    append_fast_value(mut fb, .Bool(v))
+                                }
+                            }
+                            .Text(_) | .String(_) => {
+                                if readers[seg_k].fast_column_pos(entry.field) is .Some(fpos) {
+                                    if readers[seg_k].fast_fields[fpos].column is .Str { offsets, values } {
+                                        let di: u64 = d.to_u64()
+                                        if di + 1u64 < offsets.len() {
+                                            let a: u64 = offsets[di].to_u64()
+                                            let b: u64 = offsets[di + 1u64].to_u64()
+                                            for k in a..b {
+                                                append_fast_value(mut fb, .Str(values[k].clone()))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .Facet(_) => {
+                                for f in readers[seg_k].fast_facet_values(entry.field, d) {
+                                    append_fast_value(mut fb, .Facet(f.clone()))
+                                }
+                            }
+                        }
+                        close_fast_doc_offset(mut fb)
+                    }
+                }
+                seg_k += 1u64
+            }
+            merged_fast.push(finish_fast_builder(move fb))
+        }
+    }
+
+    // Write new compacted segment files, update meta atomically, then delete obsolete segments.
+    let idx_bytes = encode_inverted_indices(merged_indices.view_of())
+    let fnm_bytes = encode_fieldnorms(merged_fnm.view_of())
+    let store_bytes = encode_doc_store(DocStore { offsets: merged_offsets, blob: merged_store_blob.into_vec() })
+    let fast_bytes = encode_fast_fields(merged_fast.view_of())
+
+    Directory.write_file(seg_idx_path(new_seg_id), idx_bytes.view_of())?
+    Directory.write_file(seg_fnm_path(new_seg_id), fnm_bytes.view_of())?
+    Directory.write_file(seg_store_path(new_seg_id), store_bytes.view_of())?
+    Directory.write_file(seg_fast_path(new_seg_id), fast_bytes.view_of())?
+
+    let new_meta = SegmentMeta {
+        id: new_seg_id,
+        max_doc: total_alive,
+        num_deleted: 0u32,
+        delete_gen: 0u64,
+    }
+    meta.segments = [new_meta]
+    meta.opstamp += 1u64
+    meta.save()?
+
+    for old_seg in old_segments {
+        delete_segment_files(old_seg)?
+    }
+
+    .Some(new_meta)
+}

@@ -1,0 +1,10 @@
+/// `tantivy`: embedded full-text search engine core in pure Blood (`caps: []`, `0 unsafe`).
+/// Inspired by `quickwit-oss/tantivy` (MIT): inverted index, BM25, phrases with slop,
+/// boolean/range/prefix/fuzzy queries, QueryParser, hierarchical facets, segments,
+/// commit/merge/delete, and deterministic binary Directory snapshots.
+Package {
+    name: "tantivy"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

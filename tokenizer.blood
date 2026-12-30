@@ -1,0 +1,572 @@
+/// Tokenizers, token filters, Unicode ASCII folding (full PT-BR diacritics + Latin blocks),
+/// composable `TextAnalyzer` pipelines, and `TokenizerManager`.
+namespace tantivy
+
+/// A single analyzed token with original UTF-8 byte offsets and logical position.
+@derive(Eq, Show)
+pub struct Token {
+    /// Byte offset (inclusive) of the token start in the original text.
+    pub offset_from: u64
+    /// Byte offset (exclusive) of the token end in the original text.
+    pub offset_to: u64
+    /// Zero-based token position in the field stream.
+    pub position: u32
+    /// Normalized token text.
+    pub text: str
+    /// Number of positions spanned by this token (1 for regular tokens).
+    pub position_length: u32
+}
+
+/// Base tokenizers matching Tantivy's core tokenizer set.
+@derive(Copy, Eq, Show)
+pub enum BaseTokenizer {
+    /// Splits on Unicode non-alphanumeric boundaries (keeps accented letters intact).
+    Simple
+    /// Emits the entire non-empty input as a single token.
+    Raw
+    /// Splits on Unicode whitespace boundaries.
+    Whitespace
+    /// Emits character n-grams of length `[min_gram, max_gram]` (optionally prefix-only).
+    Ngram { min_gram: u64, max_gram: u64, prefix_only: bool }
+}
+
+/// Composable token filters applied sequentially after a [[BaseTokenizer]].
+@derive(Eq, Show)
+pub enum TokenFilter {
+    /// Converts tokens to Unicode lowercase.
+    LowerCaser
+    /// Folds Latin/PT-BR/European accented & fullwidth Unicode characters to ASCII equivalents.
+    AsciiFolding
+    /// Removes tokens matching any entry in `words` (preserving surviving token positions).
+    StopWord { words: Vec<str> }
+    /// Removes tokens whose byte length is `>= length_limit`.
+    RemoveLong { length_limit: u64 }
+}
+
+/// Returns `true` if Unicode scalar `cp` is alphanumeric (ASCII, Latin-1/PT-BR, Latin Extended,
+/// Greek, Cyrillic, Hebrew, Arabic, CJK, and fullwidth alphanumerics).
+pub fn is_unicode_alnum(cp: u32) -> bool {
+    if cp < 128u32 {
+        return (cp >= 48u32 && cp <= 57u32)
+            || (cp >= 65u32 && cp <= 90u32)
+            || (cp >= 97u32 && cp <= 122u32)
+    }
+    // Latin-1 Supplement letters (covers all PT-BR accented chars: À-Ö, Ø-ö, ø-ÿ)
+    if (cp >= 0x00C0u32 && cp <= 0x00D6u32)
+        || (cp >= 0x00D8u32 && cp <= 0x00F6u32)
+        || (cp >= 0x00F8u32 && cp <= 0x00FFu32) {
+        return true
+    }
+    // Latin Extended-A, Extended-B, IPA, Latin Extended Additional
+    if (cp >= 0x0100u32 && cp <= 0x024Fu32) || (cp >= 0x1E00u32 && cp <= 0x1EFFu32) {
+        return true
+    }
+    // Greek & Coptic letters
+    if (cp >= 0x0370u32 && cp <= 0x0377u32)
+        || (cp >= 0x037Au32 && cp <= 0x037Du32)
+        || (cp >= 0x0386u32 && cp <= 0x03CEu32 && cp != 0x0387u32 && cp != 0x038Bu32 && cp != 0x038Du32 && cp != 0x03A2u32) {
+        return true
+    }
+    // Cyrillic
+    if cp >= 0x0400u32 && cp <= 0x04FFu32 {
+        return true
+    }
+    // Hebrew & Arabic
+    if (cp >= 0x05D0u32 && cp <= 0x05EAu32)
+        || (cp >= 0x0621u32 && cp <= 0x064Au32)
+        || (cp >= 0x0660u32 && cp <= 0x0669u32) {
+        return true
+    }
+    // Hiragana, Katakana, CJK Unified Ideographs
+    if (cp >= 0x3041u32 && cp <= 0x3096u32)
+        || (cp >= 0x30A1u32 && cp <= 0x30FAu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32) {
+        return true
+    }
+    // Fullwidth ASCII digits and letters
+    if (cp >= 0xFF10u32 && cp <= 0xFF19u32)
+        || (cp >= 0xFF21u32 && cp <= 0xFF3Au32)
+        || (cp >= 0xFF41u32 && cp <= 0xFF5Au32) {
+        return true
+    }
+    // Ordinal indicators ª º
+    cp == 0x00AAu32 || cp == 0x00BAu32
+}
+
+/// Returns `true` if Unicode scalar `cp` is whitespace.
+pub fn is_unicode_whitespace(cp: u32) -> bool {
+    if cp < 128u32 {
+        return cp == 32u32 || cp == 9u32 || cp == 10u32 || cp == 11u32 || cp == 12u32 || cp == 13u32
+    }
+    cp == 0x0085u32
+        || cp == 0x00A0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+}
+
+/// Folds a single non-ASCII Unicode scalar to its ASCII equivalent string, if one exists.
+///
+/// Covers all PT-BR diacritics (`á à â ã ä ç é è ê ë í ì î ï ó ò ô õ ö ú ù û ü ñ` and capitals),
+/// Latin-1 Supplement, Latin Extended-A, common ligatures, smart punctuation, and fullwidth ASCII.
+pub fn fold_non_ascii_char(cp: u32) -> Option<str> {
+    // Fullwidth ASCII !..~
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        let ascii: u32 = cp - 0xFF01u32 + 0x21u32
+        return .Some(std.text.from_scalar(ascii))
+    }
+    match cp {
+        // A uppercase variants
+        0x00C0u32 | 0x00C1u32 | 0x00C2u32 | 0x00C3u32 | 0x00C4u32 | 0x00C5u32
+        | 0x0100u32 | 0x0102u32 | 0x0104u32 | 0x01CDu32 | 0x01DEu32 | 0x01E0u32
+        | 0x01FAu32 | 0x1E00u32 | 0x1EA0u32 | 0x1EA2u32 | 0x1EA4u32 | 0x1EA6u32
+        | 0x1EA8u32 | 0x1EAAu32 | 0x1EACu32 | 0x1EAEu32 | 0x1EB0u32 | 0x1EB2u32
+        | 0x1EB4u32 | 0x1EB6u32 => .Some("A"),
+        // a lowercase variants
+        0x00E0u32 | 0x00E1u32 | 0x00E2u32 | 0x00E3u32 | 0x00E4u32 | 0x00E5u32
+        | 0x00AAu32 | 0x0101u32 | 0x0103u32 | 0x0105u32 | 0x01CEu32 | 0x01DFu32
+        | 0x01E1u32 | 0x01FBu32 | 0x1E01u32 | 0x1EA1u32 | 0x1EA3u32 | 0x1EA5u32
+        | 0x1EA7u32 | 0x1EA9u32 | 0x1EABu32 | 0x1EADu32 | 0x1EAFu32 | 0x1EB1u32
+        | 0x1EB3u32 | 0x1EB5u32 | 0x1EB7u32 => .Some("a"),
+        // AE ligatures
+        0x00C6u32 | 0x01E2u32 | 0x01FCu32 => .Some("AE"),
+        0x00E6u32 | 0x01E3u32 | 0x01FDu32 => .Some("ae"),
+        // C / c (including Ç / ç)
+        0x00C7u32 | 0x0106u32 | 0x0108u32 | 0x010Au32 | 0x010Cu32 | 0x1E08u32 => .Some("C"),
+        0x00E7u32 | 0x0107u32 | 0x0109u32 | 0x010Bu32 | 0x010Du32 | 0x1E09u32 => .Some("c"),
+        // D / d
+        0x00D0u32 | 0x010Eu32 | 0x0110u32 | 0x1E0Au32 | 0x1E0Cu32 | 0x1E0Eu32 => .Some("D"),
+        0x00F0u32 | 0x010Fu32 | 0x0111u32 | 0x1E0Bu32 | 0x1E0Du32 | 0x1E0Fu32 => .Some("d"),
+        // E uppercase variants
+        0x00C8u32 | 0x00C9u32 | 0x00CAu32 | 0x00CBu32 | 0x0112u32 | 0x0114u32
+        | 0x0116u32 | 0x0118u32 | 0x011Au32 | 0x1EB8u32 | 0x1EBAu32 | 0x1EBCu32
+        | 0x1EBEu32 | 0x1EC0u32 | 0x1EC2u32 | 0x1EC4u32 | 0x1EC6u32 => .Some("E"),
+        // e lowercase variants
+        0x00E8u32 | 0x00E9u32 | 0x00EAu32 | 0x00EBu32 | 0x0113u32 | 0x0115u32
+        | 0x0117u32 | 0x0119u32 | 0x011Bu32 | 0x1EB9u32 | 0x1EBBu32 | 0x1EBDu32
+        | 0x1EBFu32 | 0x1EC1u32 | 0x1EC3u32 | 0x1EC5u32 | 0x1EC7u32 => .Some("e"),
+        // G / g
+        0x011Cu32 | 0x011Eu32 | 0x0120u32 | 0x0122u32 => .Some("G"),
+        0x011Du32 | 0x011Fu32 | 0x0121u32 | 0x0123u32 => .Some("g"),
+        // H / h
+        0x0124u32 | 0x0126u32 => .Some("H"),
+        0x0125u32 | 0x0127u32 => .Some("h"),
+        // I uppercase variants
+        0x00CCu32 | 0x00CDu32 | 0x00CEu32 | 0x00CFu32 | 0x0128u32 | 0x012Au32
+        | 0x012Cu32 | 0x012Eu32 | 0x0130u32 | 0x01CFu32 | 0x1EC8u32 | 0x1ECAu32 => .Some("I"),
+        // i lowercase variants
+        0x00ECu32 | 0x00EDu32 | 0x00EEu32 | 0x00EFu32 | 0x0129u32 | 0x012Bu32
+        | 0x012Du32 | 0x012Fu32 | 0x0131u32 | 0x01D0u32 | 0x1EC9u32 | 0x1ECBu32 => .Some("i"),
+        // IJ / ij
+        0x0132u32 => .Some("IJ"),
+        0x0133u32 => .Some("ij"),
+        // J / j
+        0x0134u32 => .Some("J"),
+        0x0135u32 => .Some("j"),
+        // K / k
+        0x0136u32 => .Some("K"),
+        0x0137u32 | 0x0138u32 => .Some("k"),
+        // L / l
+        0x0139u32 | 0x013Bu32 | 0x013Du32 | 0x013Fu32 | 0x0141u32 => .Some("L"),
+        0x013Au32 | 0x013Cu32 | 0x013Eu32 | 0x0140u32 | 0x0142u32 => .Some("l"),
+        // N / n (including Ñ / ñ)
+        0x00D1u32 | 0x0143u32 | 0x0145u32 | 0x0147u32 | 0x014Au32 => .Some("N"),
+        0x00F1u32 | 0x0144u32 | 0x0146u32 | 0x0148u32 | 0x0149u32 | 0x014Bu32 => .Some("n"),
+        // O uppercase variants
+        0x00D2u32 | 0x00D3u32 | 0x00D4u32 | 0x00D5u32 | 0x00D6u32 | 0x00D8u32
+        | 0x014Cu32 | 0x014Eu32 | 0x0150u32 | 0x01A0u32 | 0x01D1u32 | 0x1ECCu32
+        | 0x1ECEu32 | 0x1ED0u32 | 0x1ED2u32 | 0x1ED4u32 | 0x1ED6u32 | 0x1ED8u32
+        | 0x1EDAu32 | 0x1EDCu32 | 0x1EDEu32 | 0x1EE0u32 | 0x1EE2u32 => .Some("O"),
+        // o lowercase variants
+        0x00F2u32 | 0x00F3u32 | 0x00F4u32 | 0x00F5u32 | 0x00F6u32 | 0x00F8u32
+        | 0x00BAu32 | 0x014Du32 | 0x014Fu32 | 0x0151u32 | 0x01A1u32 | 0x01D2u32
+        | 0x1ECDu32 | 0x1ECFu32 | 0x1ED1u32 | 0x1ED3u32 | 0x1ED5u32 | 0x1ED7u32
+        | 0x1ED9u32 | 0x1EDBu32 | 0x1EDDu32 | 0x1EDFu32 | 0x1EE1u32 | 0x1EE3u32 => .Some("o"),
+        // OE / oe
+        0x0152u32 => .Some("OE"),
+        0x0153u32 => .Some("oe"),
+        // R / r
+        0x0154u32 | 0x0156u32 | 0x0158u32 => .Some("R"),
+        0x0155u32 | 0x0157u32 | 0x0159u32 => .Some("r"),
+        // S / s / ß
+        0x015Au32 | 0x015Cu32 | 0x015Eu32 | 0x0160u32 | 0x0218u32 => .Some("S"),
+        0x015Bu32 | 0x015Du32 | 0x015Fu32 | 0x0161u32 | 0x017Fu32 | 0x0219u32 => .Some("s"),
+        0x00DFu32 => .Some("ss"),
+        0x1E9Eu32 => .Some("SS"),
+        // T / t / Thorn
+        0x0162u32 | 0x0164u32 | 0x0166u32 | 0x021Au32 => .Some("T"),
+        0x0163u32 | 0x0165u32 | 0x0167u32 | 0x021Bu32 => .Some("t"),
+        0x00DEu32 => .Some("TH"),
+        0x00FEu32 => .Some("th"),
+        // U uppercase variants
+        0x00D9u32 | 0x00DAu32 | 0x00DBu32 | 0x00DCu32 | 0x0168u32 | 0x016Au32
+        | 0x016Cu32 | 0x016Eu32 | 0x0170u32 | 0x0172u32 | 0x01AFu32 | 0x01D3u32
+        | 0x1EE4u32 | 0x1EE6u32 | 0x1EE8u32 | 0x1EEAu32 | 0x1EECu32 | 0x1EEEu32
+        | 0x1EF0u32 => .Some("U"),
+        // u lowercase variants
+        0x00F9u32 | 0x00FAu32 | 0x00FBu32 | 0x00FCu32 | 0x0169u32 | 0x016Bu32
+        | 0x016Du32 | 0x016Fu32 | 0x0171u32 | 0x0173u32 | 0x01B0u32 | 0x01D4u32
+        | 0x1EE5u32 | 0x1EE7u32 | 0x1EE9u32 | 0x1EEBu32 | 0x1EEDu32 | 0x1EEFu32
+        | 0x1EF1u32 => .Some("u"),
+        // W / w
+        0x0174u32 => .Some("W"),
+        0x0175u32 => .Some("w"),
+        // Y / y
+        0x00DDu32 | 0x0176u32 | 0x0178u32 | 0x1EF2u32 | 0x1EF4u32 | 0x1EF6u32 | 0x1EF8u32 => .Some("Y"),
+        0x00FDu32 | 0x00FFu32 | 0x0177u32 | 0x1EF3u32 | 0x1EF5u32 | 0x1EF7u32 | 0x1EF9u32 => .Some("y"),
+        // Z / z
+        0x0179u32 | 0x017Bu32 | 0x017Du32 => .Some("Z"),
+        0x017Au32 | 0x017Cu32 | 0x017Eu32 => .Some("z"),
+        // Common typographic punctuation
+        0x2018u32 | 0x2019u32 | 0x201Au32 | 0x201Bu32 => .Some("'"),
+        0x201Cu32 | 0x201Du32 | 0x201Eu32 | 0x201Fu32 | 0x00ABu32 | 0x00BBu32 => .Some("\""),
+        0x2010u32 | 0x2011u32 | 0x2012u32 | 0x2013u32 | 0x2014u32 | 0x2015u32 => .Some("-"),
+        _ => .None,
+    }
+}
+
+/// Applies ASCII folding across a UTF-8 string (zero-copy fast path for pure ASCII).
+pub fn ascii_fold_str(s: str) -> str {
+    if std.text.is_ascii(s) {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(s.len())
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let cp: u32 = d.c
+        if cp < 128u32 {
+            out.push_byte(cp.to_u8())
+        } else {
+            match fold_non_ascii_char(cp) {
+                .Some(rep) => out.push(rep),
+                .None => out.push_scalar(cp),
+            }
+        }
+        i += d.len
+    }
+    out
+}
+
+/// Standard English stop words (matching Lucene / Tantivy `Language::English`).
+pub fn english_stop_words() -> Vec<str> {
+    [
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in",
+        "into", "is", "it", "no", "not", "of", "on", "or", "such", "that", "the",
+        "their", "then", "there", "these", "they", "this", "to", "was", "will", "with",
+    ]
+}
+
+/// Common Portuguese (PT-BR) stop words (ASCII-folded + accented forms).
+pub fn portuguese_stop_words() -> Vec<str> {
+    [
+        "a", "ao", "aos", "as", "com", "como", "da", "das", "de", "do", "dos", "e",
+        "em", "entre", "era", "essa", "esse", "esta", "este", "eu", "foi", "ha",
+        "isso", "isto", "ja", "mais", "mas", "na", "nao", "nas", "no", "nos", "num",
+        "numa", "o", "os", "ou", "para", "pela", "pelas", "pelo", "pelos", "por",
+        "que", "se", "sem", "ser", "seu", "sua", "tambem", "tem", "um", "uma",
+    ]
+}
+
+priv fn tokenize_simple(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    let pos: u32 = 0u32
+    while i < n {
+        let d = std.text.decode_char(text, i)
+        if is_unicode_alnum(d.c) {
+            let start: u64 = i
+            i += d.len
+            while i < n {
+                let d2 = std.text.decode_char(text, i)
+                if !is_unicode_alnum(d2.c) {
+                    break
+                }
+                i += d2.len
+            }
+            out.push(Token {
+                offset_from: start,
+                offset_to: i,
+                position: pos,
+                text: text[start..i].clone(),
+                position_length: 1u32,
+            })
+            pos += 1u32
+        } else {
+            i += d.len
+        }
+    }
+    out
+}
+
+priv fn tokenize_raw(text: str) -> Vec<Token> {
+    if text.is_empty() {
+        return []
+    }
+    [Token {
+        offset_from: 0u64,
+        offset_to: text.len(),
+        position: 0u32,
+        text: text.clone(),
+        position_length: 1u32,
+    }]
+}
+
+priv fn tokenize_whitespace(text: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    let pos: u32 = 0u32
+    while i < n {
+        let d = std.text.decode_char(text, i)
+        if !is_unicode_whitespace(d.c) {
+            let start: u64 = i
+            i += d.len
+            while i < n {
+                let d2 = std.text.decode_char(text, i)
+                if is_unicode_whitespace(d2.c) {
+                    break
+                }
+                i += d2.len
+            }
+            out.push(Token {
+                offset_from: start,
+                offset_to: i,
+                position: pos,
+                text: text[start..i].clone(),
+                position_length: 1u32,
+            })
+            pos += 1u32
+        } else {
+            i += d.len
+        }
+    }
+    out
+}
+
+priv fn tokenize_ngram(text: str, min_gram: u64, max_gram: u64, prefix_only: bool) -> Vec<Token> {
+    if min_gram == 0u64 || min_gram > max_gram || text.is_empty() {
+        return []
+    }
+    let frontiers: Vec<u64> = [0u64]
+    let i: u64 = 0u64
+    let n: u64 = text.len()
+    while i < n {
+        let d = std.text.decode_char(text, i)
+        i += d.len
+        frontiers.push(i)
+    }
+    let num_chars: u64 = frontiers.len() - 1u64
+    if num_chars < min_gram {
+        return []
+    }
+    let out: Vec<Token> = []
+    let max_start: u64 = if prefix_only { 1u64 } else { num_chars - min_gram + 1u64 }
+    for start_idx in 0u64..max_start {
+        let from_byte: u64 = frontiers[start_idx]
+        let gram: u64 = min_gram
+        while gram <= max_gram && start_idx + gram <= num_chars {
+            let to_byte: u64 = frontiers[start_idx + gram]
+            out.push(Token {
+                offset_from: from_byte,
+                offset_to: to_byte,
+                position: 0u32,
+                text: text[from_byte..to_byte].clone(),
+                position_length: 1u32,
+            })
+            gram += 1u64
+        }
+    }
+    out
+}
+
+priv fn vec_contains_str(words: Vec<str>, needle: str) -> bool {
+    for w in words {
+        if w == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Composable text analysis pipeline: one [[BaseTokenizer]] followed by zero or more [[TokenFilter]]s.
+@derive(Eq, Show)
+pub struct TextAnalyzer {
+    pub base: BaseTokenizer
+    pub filters: Vec<TokenFilter>
+}
+
+/// Creates a [[TextAnalyzer]] from `base` with no filters.
+pub fn TextAnalyzer.new(base: BaseTokenizer) -> TextAnalyzer {
+    TextAnalyzer { base, filters: [] }
+}
+
+/// Creates a [[TextAnalyzer]] starting with `SimpleTokenizer`.
+pub fn TextAnalyzer.simple() -> TextAnalyzer {
+    TextAnalyzer.new(.Simple)
+}
+
+/// Creates a [[TextAnalyzer]] starting with `RawTokenizer`.
+pub fn TextAnalyzer.raw() -> TextAnalyzer {
+    TextAnalyzer.new(.Raw)
+}
+
+/// Creates a [[TextAnalyzer]] starting with `WhitespaceTokenizer`.
+pub fn TextAnalyzer.whitespace() -> TextAnalyzer {
+    TextAnalyzer.new(.Whitespace)
+}
+
+/// Creates a validated [[TextAnalyzer]] starting with `NgramTokenizer`.
+pub fn TextAnalyzer.ngram(min_gram: u64, max_gram: u64, prefix_only: bool) -> TextAnalyzer fails { Error } {
+    if min_gram == 0u64 {
+        fail err_invalid_arg("NgramTokenizer min_gram must be greater than 0")
+    }
+    if min_gram > max_gram {
+        fail err_invalid_arg("NgramTokenizer min_gram ($min_gram) exceeds max_gram ($max_gram)")
+    }
+    TextAnalyzer.new(.Ngram { min_gram, max_gram, prefix_only })
+}
+
+/// Appends any [[TokenFilter]] to the analyzer pipeline.
+pub fn TextAnalyzer.filter(move a: TextAnalyzer, move f: TokenFilter) -> TextAnalyzer {
+    let filters = a.filters
+    filters.push(move f)
+    TextAnalyzer { base: a.base, filters }
+}
+
+/// Appends `LowerCaser` to the pipeline.
+pub fn TextAnalyzer.filter_lower(move a: TextAnalyzer) -> TextAnalyzer {
+    a.filter(.LowerCaser)
+}
+
+/// Appends `AsciiFolding` to the pipeline.
+pub fn TextAnalyzer.filter_ascii_folding(move a: TextAnalyzer) -> TextAnalyzer {
+    a.filter(.AsciiFolding)
+}
+
+/// Appends `StopWordFilter` with explicit `words` to the pipeline.
+pub fn TextAnalyzer.filter_stop_words(move a: TextAnalyzer, move words: Vec<str>) -> TextAnalyzer {
+    a.filter(.StopWord { words })
+}
+
+/// Appends `RemoveLongFilter` dropping tokens of byte length `>= length_limit`.
+pub fn TextAnalyzer.filter_remove_long(move a: TextAnalyzer, length_limit: u64) -> TextAnalyzer {
+    a.filter(.RemoveLong { length_limit })
+}
+
+/// Executes the analyzer pipeline over `text`, returning all surviving [[Token]]s with byte offsets and positions.
+pub fn TextAnalyzer.tokenize(a: TextAnalyzer, text: str) -> Vec<Token> {
+    let tokens: Vec<Token> = match a.base {
+        .Simple => tokenize_simple(text),
+        .Raw => tokenize_raw(text),
+        .Whitespace => tokenize_whitespace(text),
+        .Ngram { min_gram, max_gram, prefix_only } => tokenize_ngram(text, min_gram, max_gram, prefix_only),
+    }
+    for flt in a.filters {
+        match flt {
+            .LowerCaser => {
+                for tok in mut tokens {
+                    tok.text = std.text.lower(tok.text)
+                }
+            }
+            .AsciiFolding => {
+                for tok in mut tokens {
+                    if !std.text.is_ascii(tok.text) {
+                        tok.text = ascii_fold_str(tok.text)
+                    }
+                }
+            }
+            .StopWord { words } => {
+                let kept: Vec<Token> = Vec.with_capacity(tokens.len())
+                for tok in move tokens {
+                    if !vec_contains_str(words, tok.text) {
+                        kept.push(move tok)
+                    }
+                }
+                tokens = move kept
+            }
+            .RemoveLong { length_limit } => {
+                let kept: Vec<Token> = Vec.with_capacity(tokens.len())
+                for tok in move tokens {
+                    if tok.text.len() < length_limit {
+                        kept.push(move tok)
+                    }
+                }
+                tokens = move kept
+            }
+        }
+    }
+    tokens
+}
+
+/// Registry mapping tokenizer names (e.g. `"default"`, `"raw"`, `"pt_ascii"`) to [[TextAnalyzer]]s.
+pub struct TokenizerManager {
+    priv map: std.SecureMap<str, TextAnalyzer>
+}
+
+/// Creates a [[TokenizerManager]] pre-populated with Tantivy's built-in tokenizers plus PT-BR/ASCII-folded presets:
+/// - `"default"`: `Simple` + `RemoveLong(40)` + `LowerCaser`
+/// - `"raw"`: `Raw`
+/// - `"whitespace"`: `Whitespace`
+/// - `"ascii_fold"` / `"pt_ascii"`: `Simple` + `RemoveLong(40)` + `LowerCaser` + `AsciiFolding`
+/// - `"pt"`: `Simple` + `RemoveLong(40)` + `LowerCaser` + `AsciiFolding` + Portuguese stop words
+/// - `"en_stop"`: `Simple` + `RemoveLong(40)` + `LowerCaser` + English stop words
+pub fn TokenizerManager.default() -> TokenizerManager {
+    let mgr = TokenizerManager {
+        map: std.SecureMap.with_key<str, TextAnalyzer>(deterministic_sip_key()),
+    }
+    mgr.register(
+        "default",
+        TextAnalyzer.simple().filter_remove_long(40u64).filter_lower(),
+    )
+    mgr.register("raw", TextAnalyzer.raw())
+    mgr.register("whitespace", TextAnalyzer.whitespace())
+    mgr.register(
+        "ascii_fold",
+        TextAnalyzer.simple().filter_remove_long(40u64).filter_lower().filter_ascii_folding(),
+    )
+    mgr.register(
+        "pt_ascii",
+        TextAnalyzer.simple().filter_remove_long(40u64).filter_lower().filter_ascii_folding(),
+    )
+    mgr.register(
+        "pt",
+        TextAnalyzer.simple()
+            .filter_remove_long(40u64)
+            .filter_lower()
+            .filter_ascii_folding()
+            .filter_stop_words(portuguese_stop_words()),
+    )
+    mgr.register(
+        "en_stop",
+        TextAnalyzer.simple()
+            .filter_remove_long(40u64)
+            .filter_lower()
+            .filter_stop_words(english_stop_words()),
+    )
+    mgr
+}
+
+/// Registers (or replaces) a named [[TextAnalyzer]].
+pub fn TokenizerManager.register(mut mgr: TokenizerManager, move name: str, move analyzer: TextAnalyzer) {
+    mgr.map.insert(move name, move analyzer)
+}
+
+/// Retrieves a cloned [[TextAnalyzer]] by `name`, failing with `UnknownTokenizer` if absent.
+pub fn TokenizerManager.get(mgr: TokenizerManager, name: str) -> TextAnalyzer fails { Error } {
+    match mgr.map.get_view(name) {
+        .Some(a) => a.to_owned(),
+        .None => fail Error.new(.UnknownTokenizer, "unknown tokenizer: '$name'"),
+    }
+}
+
+/// Returns `true` if a tokenizer named `name` is registered.
+pub fn TokenizerManager.contains(mgr: TokenizerManager, name: str) -> bool {
+    mgr.map.contains(name)
+}

@@ -1,0 +1,926 @@
+/// Immutable segment structures, binary encoding/decoding (`.idx`, `.fnm`, `.store`, `.fast`,
+/// `.del`, `meta.bin`), sorted term dictionaries with binary/prefix search, delta-encoded
+/// postings, columnar fast fields, and `SegmentReader`.
+namespace tantivy
+
+/// Canonical metadata filename inside `Directory`.
+pub const INDEX_META_PATH: str = "meta.bin"
+
+priv const TAG_META: u8 = 0x4Du8
+priv const TAG_IDX: u8 = 0x49u8
+priv const TAG_FNM: u8 = 0x46u8
+priv const TAG_STORE: u8 = 0x54u8
+priv const TAG_FAST: u8 = 0x43u8
+priv const TAG_DEL: u8 = 0x44u8
+
+/// Returns the inverted-index filename for segment `id`.
+pub fn seg_idx_path(id: u64) -> str { "seg_${id}.idx" }
+/// Returns the quantized fieldnorms filename for segment `id`.
+pub fn seg_fnm_path(id: u64) -> str { "seg_${id}.fnm" }
+/// Returns the stored-document store filename for segment `id`.
+pub fn seg_store_path(id: u64) -> str { "seg_${id}.store" }
+/// Returns the columnar fast-fields filename for segment `id`.
+pub fn seg_fast_path(id: u64) -> str { "seg_${id}.fast" }
+/// Returns the delete-tombstone bitset filename for segment `id` at generation `gen`.
+pub fn seg_del_path(id: u64, gen: u64) -> str { "seg_${id}.del.${gen}" }
+
+/// Committed metadata for one immutable segment.
+@derive(Copy, Eq, Show)
+pub struct SegmentMeta {
+    pub id: u64
+    pub max_doc: u32
+    pub num_deleted: u32
+    pub delete_gen: u64
+}
+
+/// Number of live (non-deleted) documents in `m`.
+pub fn SegmentMeta.num_docs(m: SegmentMeta) -> u32 {
+    if m.num_deleted >= m.max_doc { 0u32 } else { m.max_doc - m.num_deleted }
+}
+
+/// Top-level committed index metadata persisted atomically in `meta.bin`.
+@derive(Eq)
+pub struct IndexMeta {
+    pub schema: Schema
+    pub next_segment_id: u64
+    pub segments: Vec<SegmentMeta>
+    pub opstamp: u64
+}
+
+/// Serializes `meta` deterministically into `buf`.
+pub fn IndexMeta.encode(meta: IndexMeta, mut buf: std.bytes.Bytes) {
+    write_header(mut buf, TAG_META)
+    meta.schema.encode(mut buf)
+    write_var_u64(mut buf, meta.next_segment_id)
+    write_var_u64(mut buf, meta.opstamp)
+    write_var_u64(mut buf, meta.segments.len())
+    for seg in meta.segments {
+        write_var_u64(mut buf, seg.id)
+        write_var_u32(mut buf, seg.max_doc)
+        write_var_u32(mut buf, seg.num_deleted)
+        write_var_u64(mut buf, seg.delete_gen)
+    }
+}
+
+/// Deserializes [[IndexMeta]] from `r`.
+pub fn IndexMeta.decode(mut r: std.bytes.Reader) -> IndexMeta fails { Error } {
+    read_header(mut r, TAG_META)?
+    let schema = Schema.decode(mut r)?
+    let next_segment_id = read_var_u64(mut r)?
+    let opstamp = read_var_u64(mut r)?
+    let num_segs = read_var_u64(mut r)?
+    if num_segs > r.remaining() {
+        fail err_corrupt("segment count exceeds metadata payload")
+    }
+    let segments: Vec<SegmentMeta> = Vec.with_capacity(num_segs)
+    for _ in 0u64..num_segs {
+        let id = read_var_u64(mut r)?
+        let max_doc = read_var_u32(mut r)?
+        let num_deleted = read_var_u32(mut r)?
+        let delete_gen = read_var_u64(mut r)?
+        if num_deleted > max_doc {
+            fail err_corrupt("segment num_deleted exceeds max_doc")
+        }
+        segments.push(SegmentMeta { id, max_doc, num_deleted, delete_gen })
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in index metadata")
+    }
+    IndexMeta { schema, next_segment_id, segments, opstamp }
+}
+
+/// Loads `meta.bin` from the active [[Directory]].
+pub fn IndexMeta.load() -> IndexMeta needs { Directory } fails { Error } {
+    let bytes = Directory.read_file(INDEX_META_PATH)?
+    let r = std.bytes.Reader.new(bytes.view_of())
+    IndexMeta.decode(mut r)?
+}
+
+/// Atomically persists `meta` into `meta.bin` in the active [[Directory]].
+pub fn IndexMeta.save(meta: IndexMeta) needs { Directory } fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    meta.encode(mut buf)
+    Directory.atomic_write(INDEX_META_PATH, buf.view_of())?
+}
+
+/// One decoded posting entry: document ID, term frequency, and optional token positions.
+@derive(Eq, Show)
+pub struct Posting {
+    pub doc_id: u32
+    pub term_freq: u32
+    pub positions: Vec<u32>
+}
+
+/// One entry in a field's lexicographically sorted term dictionary.
+@derive(Eq, Show)
+pub struct TermDictEntry {
+    pub term: str
+    pub doc_freq: u32
+    pub posting_offset: u64
+    pub posting_len: u32
+}
+
+/// Encodes a sorted list of [[Posting]]s using delta-encoded `doc_id`s, varint `term_freq`,
+/// and delta-encoded `positions` into `blob`, returning `(offset, byte_len)`.
+pub fn encode_posting_list(
+    postings: [Posting],
+    record_option: IndexRecordOption,
+    mut blob: std.bytes.Bytes,
+) -> (u64, u32) {
+    let start: u64 = blob.len()
+    let prev_doc: u32 = 0u32
+    let first: bool = true
+    for p in postings {
+        let doc_delta: u32 = if first { p.doc_id } else { p.doc_id - prev_doc }
+        write_var_u32(mut blob, doc_delta)
+        prev_doc = p.doc_id
+        first = false
+        if record_option.has_freq() {
+            write_var_u32(mut blob, p.term_freq)
+        }
+        if record_option.has_positions() {
+            write_var_u64(mut blob, p.positions.len())
+            let prev_pos: u32 = 0u32
+            for pos in p.positions {
+                let pdelta: u32 = if pos >= prev_pos { pos - prev_pos } else { 0u32 }
+                write_var_u32(mut blob, pdelta)
+                prev_pos = pos
+            }
+        }
+    }
+    let byte_len: u32 = (blob.len() - start).to_u32()
+    (start, byte_len)
+}
+
+/// Decodes `doc_freq` postings from delta-encoded `slice`.
+pub fn decode_posting_list(
+    slice: [u8],
+    doc_freq: u32,
+    record_option: IndexRecordOption,
+) -> Vec<Posting> fails { Error } {
+    let r = std.bytes.Reader.new(slice)
+    let out: Vec<Posting> = Vec.with_capacity(doc_freq.to_u64())
+    let doc_acc: u32 = 0u32
+    for i in 0u32..doc_freq {
+        let delta = read_var_u32(mut r)?
+        if i == 0u32 {
+            doc_acc = delta
+        } else {
+            let next = try {
+                doc_acc.checked_add(delta)?
+            } catch {
+                std.Overflow {} => fail err_corrupt("posting doc_id delta overflow")
+            }
+            doc_acc = next
+        }
+        let tf: u32 = if record_option.has_freq() {
+            read_var_u32(mut r)?
+        } else {
+            1u32
+        }
+        let positions: Vec<u32> = if record_option.has_positions() {
+            let pos_count = read_var_u64(mut r)?
+            if pos_count > r.remaining() {
+                fail err_corrupt("position count exceeds posting payload")
+            }
+            let ps: Vec<u32> = Vec.with_capacity(pos_count)
+            let pos_acc: u32 = 0u32
+            for _ in 0u64..pos_count {
+                let pdelta = read_var_u32(mut r)?
+                let next_p = try {
+                    pos_acc.checked_add(pdelta)?
+                } catch {
+                    std.Overflow {} => fail err_corrupt("posting position delta overflow")
+                }
+                pos_acc = next_p
+                ps.push(pos_acc)
+            }
+            ps
+        } else {
+            []
+        }
+        out.push(Posting { doc_id: doc_acc, term_freq: tf, positions })
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in posting list")
+    }
+    out
+}
+
+/// Per-field inverted index inside an immutable segment: sorted term dictionary + delta postings blob.
+pub struct FieldInvertedIndex {
+    pub field: Field
+    pub record_option: IndexRecordOption
+    pub total_num_tokens: u64
+    pub doc_token_counts: Vec<u32>
+    pub terms: Vec<TermDictEntry>
+    pub postings_blob: Vec<u8>
+}
+
+/// Binary searches for the smallest index `i` where `idx.terms[i].term >= key`.
+pub fn FieldInvertedIndex.lower_bound(idx: FieldInvertedIndex, key: str) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = idx.terms.len()
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let cmp = std.text.cmp(idx.terms[mid].term, key)
+        if cmp is .Less {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Looks up exact `term` via O(log V) binary search over the sorted term dictionary.
+pub fn FieldInvertedIndex.find_term(idx: FieldInvertedIndex, term: str) -> Option<TermDictEntry> {
+    let pos = idx.lower_bound(term)
+    if pos < idx.terms.len() && idx.terms[pos].term == term {
+        .Some(idx.terms[pos].clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns all dictionary entries whose term starts with `prefix` using binary search + contiguous scan.
+pub fn FieldInvertedIndex.terms_with_prefix(idx: FieldInvertedIndex, prefix: str) -> Vec<TermDictEntry> {
+    let out: Vec<TermDictEntry> = []
+    let i: u64 = idx.lower_bound(prefix)
+    let n: u64 = idx.terms.len()
+    while i < n {
+        if idx.terms[i].term.starts_with(prefix) {
+            out.push(idx.terms[i].clone())
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Returns all dictionary entries matching a lexicographic bound range.
+pub fn FieldInvertedIndex.terms_in_range(
+    idx: FieldInvertedIndex,
+    lower: StrBound,
+    upper: StrBound,
+) -> Vec<TermDictEntry> {
+    let n: u64 = idx.terms.len()
+    let start: u64 = match lower {
+        .Unbounded => 0u64,
+        .Included(lo_k) => idx.lower_bound(lo_k),
+        .Excluded(lo_k) => {
+            let p = idx.lower_bound(lo_k)
+            if p < n && idx.terms[p].term == lo_k { p + 1u64 } else { p }
+        }
+    }
+    let out: Vec<TermDictEntry> = []
+    let i: u64 = start
+    while i < n {
+        let cur_term = idx.terms[i].term
+        let past_upper: bool = match upper {
+            .Unbounded => false,
+            .Included(hi_k) => std.text.cmp(cur_term, hi_k) is .Greater,
+            .Excluded(hi_k) => !(std.text.cmp(cur_term, hi_k) is .Less),
+        }
+        if past_upper {
+            break
+        }
+        out.push(idx.terms[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Decodes the delta-encoded posting list referenced by `entry`.
+pub fn FieldInvertedIndex.decode_postings(idx: FieldInvertedIndex, entry: TermDictEntry) -> Vec<Posting> fails { Error } {
+    let start: u64 = entry.posting_offset
+    let end: u64 = start + entry.posting_len.to_u64()
+    if end > idx.postings_blob.len() {
+        fail err_corrupt("posting slice out of bounds")
+    }
+    let slice: [u8] = idx.postings_blob.view_of()[start..end]
+    decode_posting_list(slice, entry.doc_freq, idx.record_option)?
+}
+
+/// Convenience lookup: finds `term` and decodes its posting list (empty `Vec` if absent).
+pub fn FieldInvertedIndex.postings_for_term(idx: FieldInvertedIndex, term: str) -> Vec<Posting> fails { Error } {
+    match idx.find_term(term) {
+        .Some(entry) => idx.decode_postings(entry)?,
+        .None => [],
+    }
+}
+
+/// Serializes a list of [[FieldInvertedIndex]] sections into `.idx` binary format.
+pub fn encode_inverted_indices(indices: [FieldInvertedIndex]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    write_header(mut buf, TAG_IDX)
+    write_var_u64(mut buf, indices.len())
+    for idx in indices {
+        write_var_u32(mut buf, idx.field.id)
+        let opt_byte: u8 = match idx.record_option {
+            .Basic => 0u8,
+            .WithFreqs => 1u8,
+            .WithFreqsAndPositions => 2u8,
+        }
+        buf.push_byte(opt_byte)
+        write_var_u64(mut buf, idx.total_num_tokens)
+        write_var_u64(mut buf, idx.doc_token_counts.len())
+        for c in idx.doc_token_counts {
+            write_var_u32(mut buf, c)
+        }
+        write_var_u64(mut buf, idx.terms.len())
+        for te in idx.terms {
+            write_str(mut buf, te.term)
+            write_var_u32(mut buf, te.doc_freq)
+            write_var_u64(mut buf, te.posting_offset)
+            write_var_u32(mut buf, te.posting_len)
+        }
+        write_bytes(mut buf, idx.postings_blob.view_of())
+    }
+    buf.into_vec()
+}
+
+/// Deserializes `.idx` binary bytes into per-field [[FieldInvertedIndex]] readers.
+pub fn decode_inverted_indices(data: [u8]) -> Vec<FieldInvertedIndex> fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    read_header(mut r, TAG_IDX)?
+    let num_fields = read_var_u64(mut r)?
+    if num_fields > r.remaining() {
+        fail err_corrupt("inverted index field count exceeds payload")
+    }
+    let out: Vec<FieldInvertedIndex> = Vec.with_capacity(num_fields)
+    for _ in 0u64..num_fields {
+        let fid = read_var_u32(mut r)?
+        let opt_b = read_u8(mut r)?
+        let record_option: IndexRecordOption = match opt_b {
+            0u8 => .Basic,
+            1u8 => .WithFreqs,
+            2u8 => .WithFreqsAndPositions,
+            _ => fail err_corrupt("invalid record_option in .idx: $opt_b"),
+        }
+        let total_num_tokens = read_var_u64(mut r)?
+        let num_docs = read_var_u64(mut r)?
+        if num_docs > r.remaining() {
+            fail err_corrupt("doc_token_counts exceeds payload")
+        }
+        let doc_token_counts: Vec<u32> = Vec.with_capacity(num_docs)
+        for _ in 0u64..num_docs {
+            doc_token_counts.push(read_var_u32(mut r)?)
+        }
+        let num_terms = read_var_u64(mut r)?
+        if num_terms > r.remaining() {
+            fail err_corrupt("term dictionary count exceeds payload")
+        }
+        let terms: Vec<TermDictEntry> = Vec.with_capacity(num_terms)
+        for _ in 0u64..num_terms {
+            let term = read_str(mut r)?
+            let doc_freq = read_var_u32(mut r)?
+            let posting_offset = read_var_u64(mut r)?
+            let posting_len = read_var_u32(mut r)?
+            terms.push(TermDictEntry { term, doc_freq, posting_offset, posting_len })
+        }
+        let postings_blob = read_bytes(mut r)?
+        out.push(FieldInvertedIndex {
+            field: Field { id: fid },
+            record_option,
+            total_num_tokens,
+            doc_token_counts,
+            terms,
+            postings_blob,
+        })
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in .idx file")
+    }
+    out
+}
+
+/// Per-field quantized fieldnorms array serialized in `.fnm`.
+pub struct FieldNormColumn {
+    pub field: Field
+    pub norms: Vec<u8>
+}
+
+/// Encodes per-field quantized fieldnorms into `.fnm` binary format.
+pub fn encode_fieldnorms(cols: [FieldNormColumn]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    write_header(mut buf, TAG_FNM)
+    write_var_u64(mut buf, cols.len())
+    for col in cols {
+        write_var_u32(mut buf, col.field.id)
+        write_bytes(mut buf, col.norms.view_of())
+    }
+    buf.into_vec()
+}
+
+/// Decodes `.fnm` binary bytes into [[FieldNormColumn]]s.
+pub fn decode_fieldnorms(data: [u8]) -> Vec<FieldNormColumn> fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    read_header(mut r, TAG_FNM)?
+    let n = read_var_u64(mut r)?
+    if n > r.remaining() {
+        fail err_corrupt("fieldnorms column count exceeds payload")
+    }
+    let out: Vec<FieldNormColumn> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let fid = read_var_u32(mut r)?
+        let norms = read_bytes(mut r)?
+        out.push(FieldNormColumn { field: Field { id: fid }, norms })
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in .fnm file")
+    }
+    out
+}
+
+/// Indexed O(1) random-access document store (`.store`).
+pub struct DocStore {
+    pub offsets: Vec<u64>
+    pub blob: Vec<u8>
+}
+
+/// Number of documents stored in `store`.
+pub fn DocStore.num_docs(store: DocStore) -> u32 {
+    if store.offsets.len() <= 1u64 { 0u32 } else { (store.offsets.len() - 1u64).to_u32() }
+}
+
+/// Decodes the stored [[Document]] for `doc_id`.
+pub fn DocStore.get_doc(store: DocStore, doc_id: u32) -> Document fails { Error } {
+    let idx: u64 = doc_id.to_u64()
+    if idx + 1u64 >= store.offsets.len() {
+        fail Error.new(.DocOutOfBounds, "doc_id $doc_id out of bounds in doc store")
+    }
+    let start: u64 = store.offsets[idx]
+    let end: u64 = store.offsets[idx + 1u64]
+    if end > store.blob.len() || start > end {
+        fail err_corrupt("invalid doc store offset range")
+    }
+    let r = std.bytes.Reader.new(store.blob.view_of()[start..end])
+    Document.decode(mut r)?
+}
+
+/// Borrows the raw serialized bytes of `doc_id` for zero-decode copying during segment merge.
+pub fn DocStore.raw_doc_bytes(store: DocStore, doc_id: u32) -> [u8] fails { Error } {
+    let idx: u64 = doc_id.to_u64()
+    if idx + 1u64 >= store.offsets.len() {
+        fail Error.new(.DocOutOfBounds, "doc_id $doc_id out of bounds in doc store")
+    }
+    let start: u64 = store.offsets[idx]
+    let end: u64 = store.offsets[idx + 1u64]
+    if end > store.blob.len() || start > end {
+        fail err_corrupt("invalid doc store offset range")
+    }
+    store.blob.view_of()[start..end]
+}
+
+/// Encodes `store` into `.store` binary format.
+pub fn encode_doc_store(store: DocStore) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    write_header(mut buf, TAG_STORE)
+    write_var_u64(mut buf, store.offsets.len())
+    let prev: u64 = 0u64
+    for off in store.offsets {
+        write_var_u64(mut buf, off - prev)
+        prev = off
+    }
+    write_bytes(mut buf, store.blob.view_of())
+    buf.into_vec()
+}
+
+/// Decodes `.store` binary bytes into a [[DocStore]].
+pub fn decode_doc_store(data: [u8]) -> DocStore fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    read_header(mut r, TAG_STORE)?
+    let num_offsets = read_var_u64(mut r)?
+    if num_offsets == 0u64 || num_offsets > r.remaining() + 1u64 {
+        fail err_corrupt("invalid doc store offset table length")
+    }
+    let offsets: Vec<u64> = Vec.with_capacity(num_offsets)
+    let acc: u64 = 0u64
+    for _ in 0u64..num_offsets {
+        let delta = read_var_u64(mut r)?
+        let next = try {
+            acc.checked_add(delta)?
+        } catch {
+            std.Overflow {} => fail err_corrupt("doc store offset overflow")
+        }
+        acc = next
+        offsets.push(acc)
+    }
+    let blob = read_bytes(mut r)?
+    if offsets[offsets.len() - 1u64] > blob.len() {
+        fail err_corrupt("doc store final offset exceeds blob length")
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in .store file")
+    }
+    DocStore { offsets, blob }
+}
+
+/// Dense multi-valued columnar storage for one fast field.
+///
+/// Document `d` owns values at index range `offsets[d]..offsets[d + 1]`.
+pub enum FastColumn {
+    I64 { offsets: Vec<u32>, values: Vec<i64>, min_val: i64, max_val: i64, has_values: bool }
+    U64 { offsets: Vec<u32>, values: Vec<u64>, min_val: u64, max_val: u64, has_values: bool }
+    F64 { offsets: Vec<u32>, values: Vec<f64>, min_val: f64, max_val: f64, has_values: bool }
+    Bool { offsets: Vec<u32>, values: Vec<u8> }
+    Str { offsets: Vec<u32>, values: Vec<str> }
+    Facet { dict: Vec<Facet>, offsets: Vec<u32>, ords: Vec<u32> }
+}
+
+/// Fast column tagged with its schema [[Field]].
+pub struct FieldFastColumn {
+    pub field: Field
+    pub column: FastColumn
+}
+
+/// Encodes all fast-field columns of a segment into `.fast` binary format.
+pub fn encode_fast_fields(cols: [FieldFastColumn]) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    write_header(mut buf, TAG_FAST)
+    write_var_u64(mut buf, cols.len())
+    for fc in cols {
+        write_var_u32(mut buf, fc.field.id)
+        match fc.column {
+            .I64 { offsets, values, min_val, max_val, has_values } => {
+                buf.push_byte(0u8)
+                write_bool(mut buf, has_values)
+                write_var_i64(mut buf, min_val)
+                write_var_i64(mut buf, max_val)
+                write_delta_u32s(mut buf, offsets.view_of())
+                write_var_u64(mut buf, values.len())
+                for v in values {
+                    write_var_i64(mut buf, v)
+                }
+            }
+            .U64 { offsets, values, min_val, max_val, has_values } => {
+                buf.push_byte(1u8)
+                write_bool(mut buf, has_values)
+                write_var_u64(mut buf, min_val)
+                write_var_u64(mut buf, max_val)
+                write_delta_u32s(mut buf, offsets.view_of())
+                write_var_u64(mut buf, values.len())
+                for v in values {
+                    write_var_u64(mut buf, v)
+                }
+            }
+            .F64 { offsets, values, min_val, max_val, has_values } => {
+                buf.push_byte(2u8)
+                write_bool(mut buf, has_values)
+                write_f64(mut buf, min_val)
+                write_f64(mut buf, max_val)
+                write_delta_u32s(mut buf, offsets.view_of())
+                write_var_u64(mut buf, values.len())
+                for v in values {
+                    write_f64(mut buf, v)
+                }
+            }
+            .Bool { offsets, values } => {
+                buf.push_byte(3u8)
+                write_delta_u32s(mut buf, offsets.view_of())
+                write_bytes(mut buf, values.view_of())
+            }
+            .Str { offsets, values } => {
+                buf.push_byte(4u8)
+                write_delta_u32s(mut buf, offsets.view_of())
+                write_var_u64(mut buf, values.len())
+                for v in values {
+                    write_str(mut buf, v)
+                }
+            }
+            .Facet { dict, offsets, ords } => {
+                buf.push_byte(5u8)
+                write_var_u64(mut buf, dict.len())
+                for f in dict {
+                    write_str(mut buf, f.encoded_str())
+                }
+                write_delta_u32s(mut buf, offsets.view_of())
+                write_var_u64(mut buf, ords.len())
+                for o in ords {
+                    write_var_u32(mut buf, o)
+                }
+            }
+        }
+    }
+    buf.into_vec()
+}
+
+/// Decodes `.fast` binary bytes into [[FieldFastColumn]]s.
+pub fn decode_fast_fields(data: [u8]) -> Vec<FieldFastColumn> fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    read_header(mut r, TAG_FAST)?
+    let num_cols = read_var_u64(mut r)?
+    if num_cols > r.remaining() {
+        fail err_corrupt("fast field column count exceeds payload")
+    }
+    let out: Vec<FieldFastColumn> = Vec.with_capacity(num_cols)
+    for _ in 0u64..num_cols {
+        let fid = read_var_u32(mut r)?
+        let tag = read_u8(mut r)?
+        let col: FastColumn = match tag {
+            0u8 => {
+                let has_values = read_bool(mut r)?
+                let min_val = read_var_i64(mut r)?
+                let max_val = read_var_i64(mut r)?
+                let offsets = read_delta_u32s(mut r)?
+                let n = read_var_u64(mut r)?
+                if n > r.remaining() { fail err_corrupt("fast i64 values exceed payload") }
+                let values: Vec<i64> = Vec.with_capacity(n)
+                for _ in 0u64..n { values.push(read_var_i64(mut r)?) }
+                FastColumn.I64 { offsets, values, min_val, max_val, has_values }
+            }
+            1u8 => {
+                let has_values = read_bool(mut r)?
+                let min_val = read_var_u64(mut r)?
+                let max_val = read_var_u64(mut r)?
+                let offsets = read_delta_u32s(mut r)?
+                let n = read_var_u64(mut r)?
+                if n > r.remaining() { fail err_corrupt("fast u64 values exceed payload") }
+                let values: Vec<u64> = Vec.with_capacity(n)
+                for _ in 0u64..n { values.push(read_var_u64(mut r)?) }
+                FastColumn.U64 { offsets, values, min_val, max_val, has_values }
+            }
+            2u8 => {
+                let has_values = read_bool(mut r)?
+                let min_val = read_f64(mut r)?
+                let max_val = read_f64(mut r)?
+                let offsets = read_delta_u32s(mut r)?
+                let n = read_var_u64(mut r)?
+                if n * 8u64 > r.remaining() { fail err_corrupt("fast f64 values exceed payload") }
+                let values: Vec<f64> = Vec.with_capacity(n)
+                for _ in 0u64..n { values.push(read_f64(mut r)?) }
+                FastColumn.F64 { offsets, values, min_val, max_val, has_values }
+            }
+            3u8 => {
+                let offsets = read_delta_u32s(mut r)?
+                let values = read_bytes(mut r)?
+                FastColumn.Bool { offsets, values }
+            }
+            4u8 => {
+                let offsets = read_delta_u32s(mut r)?
+                let n = read_var_u64(mut r)?
+                if n > r.remaining() { fail err_corrupt("fast str values exceed payload") }
+                let values: Vec<str> = Vec.with_capacity(n)
+                for _ in 0u64..n { values.push(read_str(mut r)?) }
+                FastColumn.Str { offsets, values }
+            }
+            5u8 => {
+                let dn = read_var_u64(mut r)?
+                if dn > r.remaining() { fail err_corrupt("fast facet dict exceeds payload") }
+                let dict: Vec<Facet> = Vec.with_capacity(dn)
+                for _ in 0u64..dn { dict.push(Facet.from_encoded(read_str(mut r)?)) }
+                let offsets = read_delta_u32s(mut r)?
+                let on = read_var_u64(mut r)?
+                if on > r.remaining() { fail err_corrupt("fast facet ords exceed payload") }
+                let ords: Vec<u32> = Vec.with_capacity(on)
+                for _ in 0u64..on { ords.push(read_var_u32(mut r)?) }
+                FastColumn.Facet { dict, offsets, ords }
+            }
+            _ => fail err_corrupt("unknown fast column tag: $tag"),
+        }
+        out.push(FieldFastColumn { field: Field { id: fid }, column: col })
+    }
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in .fast file")
+    }
+    out
+}
+
+/// Encodes a tombstone [[BitSet]] into `.del.<gen>` binary format.
+pub fn encode_delete_bitset(bs: BitSet) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    write_header(mut buf, TAG_DEL)
+    bs.encode(mut buf)
+    buf.into_vec()
+}
+
+/// Decodes `.del.<gen>` binary bytes into a [[BitSet]].
+pub fn decode_delete_bitset(data: [u8]) -> BitSet fails { Error } {
+    let r = std.bytes.Reader.new(data)
+    read_header(mut r, TAG_DEL)?
+    let bs = BitSet.decode(mut r)?
+    if !r.is_empty() {
+        fail err_corrupt("trailing bytes in .del file")
+    }
+    bs
+}
+
+/// Read-only view over one committed segment loaded from [[Directory]].
+pub struct SegmentReader {
+    pub meta: SegmentMeta
+    pub inverted_indices: Vec<FieldInvertedIndex>
+    pub fieldnorms: Vec<FieldNormColumn>
+    pub doc_store: DocStore
+    pub fast_fields: Vec<FieldFastColumn>
+    pub deleted_bitset: BitSet
+}
+
+/// Opens a committed segment (`meta`) by loading `.idx`, `.fnm`, `.store`, `.fast`, and optional `.del.<gen>`.
+pub fn SegmentReader.open(meta: SegmentMeta) -> SegmentReader needs { Directory } fails { Error } {
+    let idx_bytes = Directory.read_file(seg_idx_path(meta.id))?
+    let fnm_bytes = Directory.read_file(seg_fnm_path(meta.id))?
+    let store_bytes = Directory.read_file(seg_store_path(meta.id))?
+    let fast_bytes = Directory.read_file(seg_fast_path(meta.id))?
+    let inverted_indices = decode_inverted_indices(idx_bytes.view_of())?
+    let fieldnorms = decode_fieldnorms(fnm_bytes.view_of())?
+    let doc_store = decode_doc_store(store_bytes.view_of())?
+    let fast_fields = decode_fast_fields(fast_bytes.view_of())?
+    let deleted_bitset = if meta.delete_gen > 0u64 {
+        let del_bytes = Directory.read_file(seg_del_path(meta.id, meta.delete_gen))?
+        decode_delete_bitset(del_bytes.view_of())?
+    } else {
+        BitSet.with_max_value(meta.max_doc)
+    }
+    SegmentReader {
+        meta,
+        inverted_indices,
+        fieldnorms,
+        doc_store,
+        fast_fields,
+        deleted_bitset,
+    }
+}
+
+/// Total documents ever added to this segment (including deleted).
+pub fn SegmentReader.max_doc(sr: SegmentReader) -> u32 {
+    sr.meta.max_doc
+}
+
+/// Number of live (non-deleted) documents in this segment.
+pub fn SegmentReader.num_docs(sr: SegmentReader) -> u32 {
+    let del = sr.deleted_bitset.len()
+    if del >= sr.meta.max_doc { 0u32 } else { sr.meta.max_doc - del }
+}
+
+/// Returns `true` if `doc_id` has been deleted via tombstone.
+pub fn SegmentReader.is_deleted(sr: SegmentReader, doc_id: u32) -> bool {
+    sr.deleted_bitset.contains(doc_id)
+}
+
+/// Returns `true` if `doc_id` is in range and not deleted.
+pub fn SegmentReader.is_alive(sr: SegmentReader, doc_id: u32) -> bool {
+    doc_id < sr.meta.max_doc && !sr.deleted_bitset.contains(doc_id)
+}
+
+/// Fetches the stored [[Document]] for `doc_id`.
+pub fn SegmentReader.doc(sr: SegmentReader, doc_id: u32) -> Document fails { Error } {
+    sr.doc_store.get_doc(doc_id)?
+}
+
+/// Returns the index into `sr.inverted_indices` for `field`, if indexed.
+pub fn SegmentReader.inverted_index_pos(sr: SegmentReader, field: Field) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = sr.inverted_indices.len()
+    while i < n {
+        if sr.inverted_indices[i].field == field {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the [[FieldNormReader]] for `field` (or a constant `fieldnorm = 1` reader if disabled).
+pub fn SegmentReader.fieldnorm_reader(sr: SegmentReader, field: Field) -> FieldNormReader {
+    for col in sr.fieldnorms {
+        if col.field == field {
+            return FieldNormReader.from_bytes(col.norms.clone())
+        }
+    }
+    FieldNormReader.constant(sr.meta.max_doc, 1u32)
+}
+
+/// Returns the quantized `fieldnorm_id` for `(field, doc_id)` (1 if fieldnorms disabled).
+pub fn SegmentReader.fieldnorm_id(sr: SegmentReader, field: Field, doc_id: u32) -> u8 {
+    for col in sr.fieldnorms {
+        if col.field == field {
+            let idx: u64 = doc_id.to_u64()
+            return if idx < col.norms.len() { col.norms[idx] } else { 0u8 }
+        }
+    }
+    1u8
+}
+
+/// Returns total tokens indexed in `field` within this segment.
+pub fn SegmentReader.total_num_tokens(sr: SegmentReader, field: Field) -> u64 {
+    match sr.inverted_index_pos(field) {
+        .Some(pos) => sr.inverted_indices[pos].total_num_tokens,
+        .None => 0u64,
+    }
+}
+
+/// Returns document frequency of `term` within this segment.
+pub fn SegmentReader.doc_freq(sr: SegmentReader, term: Term) -> u32 {
+    match sr.inverted_index_pos(term.field) {
+        .Some(pos) => match sr.inverted_indices[pos].find_term(term.key) {
+            .Some(entry) => entry.doc_freq,
+            .None => 0u32,
+        },
+        .None => 0u32,
+    }
+}
+
+/// Returns the index into `sr.fast_fields` for `field`, if present.
+pub fn SegmentReader.fast_column_pos(sr: SegmentReader, field: Field) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = sr.fast_fields.len()
+    while i < n {
+        if sr.fast_fields[i].field == field {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reads all fast `i64` values for `(field, doc_id)`.
+pub fn SegmentReader.fast_i64_values(sr: SegmentReader, field: Field, doc_id: u32) -> Vec<i64> {
+    let .Some(pos) = sr.fast_column_pos(field) else { return [] }
+    match sr.fast_fields[pos].column {
+        .I64 { offsets, values, .. } => {
+            let idx: u64 = doc_id.to_u64()
+            if idx + 1u64 >= offsets.len() { return [] }
+            let a: u64 = offsets[idx].to_u64()
+            let b: u64 = offsets[idx + 1u64].to_u64()
+            let out: Vec<i64> = Vec.with_capacity(b - a)
+            for k in a..b { out.push(values[k]) }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// Reads all fast `u64` values for `(field, doc_id)`.
+pub fn SegmentReader.fast_u64_values(sr: SegmentReader, field: Field, doc_id: u32) -> Vec<u64> {
+    let .Some(pos) = sr.fast_column_pos(field) else { return [] }
+    match sr.fast_fields[pos].column {
+        .U64 { offsets, values, .. } => {
+            let idx: u64 = doc_id.to_u64()
+            if idx + 1u64 >= offsets.len() { return [] }
+            let a: u64 = offsets[idx].to_u64()
+            let b: u64 = offsets[idx + 1u64].to_u64()
+            let out: Vec<u64> = Vec.with_capacity(b - a)
+            for k in a..b { out.push(values[k]) }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// Reads all fast `f64` values for `(field, doc_id)`.
+pub fn SegmentReader.fast_f64_values(sr: SegmentReader, field: Field, doc_id: u32) -> Vec<f64> {
+    let .Some(pos) = sr.fast_column_pos(field) else { return [] }
+    match sr.fast_fields[pos].column {
+        .F64 { offsets, values, .. } => {
+            let idx: u64 = doc_id.to_u64()
+            if idx + 1u64 >= offsets.len() { return [] }
+            let a: u64 = offsets[idx].to_u64()
+            let b: u64 = offsets[idx + 1u64].to_u64()
+            let out: Vec<f64> = Vec.with_capacity(b - a)
+            for k in a..b { out.push(values[k]) }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// Reads all fast `bool` values for `(field, doc_id)`.
+pub fn SegmentReader.fast_bool_values(sr: SegmentReader, field: Field, doc_id: u32) -> Vec<bool> {
+    let .Some(pos) = sr.fast_column_pos(field) else { return [] }
+    match sr.fast_fields[pos].column {
+        .Bool { offsets, values } => {
+            let idx: u64 = doc_id.to_u64()
+            if idx + 1u64 >= offsets.len() { return [] }
+            let a: u64 = offsets[idx].to_u64()
+            let b: u64 = offsets[idx + 1u64].to_u64()
+            let out: Vec<bool> = Vec.with_capacity(b - a)
+            for k in a..b { out.push(values[k] != 0u8) }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// Reads all fast `Facet` values for `(field, doc_id)`.
+pub fn SegmentReader.fast_facet_values(sr: SegmentReader, field: Field, doc_id: u32) -> Vec<Facet> {
+    let .Some(pos) = sr.fast_column_pos(field) else { return [] }
+    match sr.fast_fields[pos].column {
+        .Facet { dict, offsets, ords } => {
+            let idx: u64 = doc_id.to_u64()
+            if idx + 1u64 >= offsets.len() { return [] }
+            let a: u64 = offsets[idx].to_u64()
+            let b: u64 = offsets[idx + 1u64].to_u64()
+            let out: Vec<Facet> = Vec.with_capacity(b - a)
+            for k in a..b {
+                let ord: u64 = ords[k].to_u64()
+                if ord < dict.len() {
+                    out.push(dict[ord].clone())
+                }
+            }
+            out
+        }
+        _ => [],
+    }
+}

@@ -1,0 +1,282 @@
+/// Search result collectors: `TopDocs` (bounded heap with deterministic tie-breaking),
+/// `Count`, and `FacetCollector` / `FacetCounts` (hierarchical facet aggregation).
+namespace tantivy
+
+/// Unique address of a document within a [[Searcher]] snapshot (`segment_ord`, `doc_id`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct DocAddress {
+    pub segment_ord: u32
+    pub doc_id: u32
+}
+
+/// Constructs a [[DocAddress]].
+pub fn DocAddress.new(segment_ord: u32, doc_id: u32) -> DocAddress {
+    DocAddress { segment_ord, doc_id }
+}
+
+/// A search hit pairing a relevance `score` with its [[DocAddress]].
+@derive(Copy, Eq, Show)
+pub struct ScoredDoc {
+    pub score: f64
+    pub doc_address: DocAddress
+}
+
+/// Wrapper stored inside `std.BinaryHeap` so the WORST entry sits at the heap root:
+/// lower score is "greater" (evicted first), and on equal scores a larger `DocAddress`
+/// is "greater" (evicted first) so ties deterministically favor smaller `DocAddress`.
+@derive(Copy, Eq)
+priv struct TopDocHeapItem {
+    priv score: f64
+    priv doc_address: DocAddress
+}
+
+priv fn top_doc_is_better(a_score: f64, a_addr: DocAddress, b_score: f64, b_addr: DocAddress) -> bool {
+    if a_score > b_score {
+        true
+    } else if a_score < b_score {
+        false
+    } else {
+        std.Ord.cmp(a_addr, b_addr) is .Less
+    }
+}
+
+impl std.Ord for TopDocHeapItem {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        // Reverse natural goodness so the worst kept item sits at index 0 of BinaryHeap (max-heap).
+        if a.score < b.score {
+            .Greater
+        } else if a.score > b.score {
+            .Less
+        } else if a.score.is_nan() && !b.score.is_nan() {
+            .Greater
+        } else if !a.score.is_nan() && b.score.is_nan() {
+            .Less
+        } else {
+            std.Ord.cmp(a.doc_address, b.doc_address)
+        }
+    }
+
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+/// Collector returning the top `limit` documents (after skipping `offset`), ranked by
+/// descending score with deterministic ascending `DocAddress` tie-breaking.
+@derive(Copy, Eq, Show)
+pub struct TopDocs {
+    pub limit: u64
+    pub offset: u64
+}
+
+/// Creates a [[TopDocs]] collector returning up to `limit` hits.
+pub fn TopDocs.with_limit(limit: u64) -> TopDocs {
+    TopDocs { limit, offset: 0u64 }
+}
+
+/// Sets a pagination `offset` (skipping the first `offset` highest-ranked hits).
+pub fn TopDocs.and_offset(td: TopDocs, offset: u64) -> TopDocs {
+    TopDocs { limit: td.limit, offset }
+}
+
+/// Streaming bounded top-K heap accumulator driven by `Searcher.search_top_docs`.
+pub struct TopDocsAccumulator {
+    priv limit: u64
+    priv offset: u64
+    priv cap_k: u64
+    priv heap: std.BinaryHeap<TopDocHeapItem>
+}
+
+/// Initializes a [[TopDocsAccumulator]] from `cfg`.
+pub fn TopDocsAccumulator.new(cfg: TopDocs) -> TopDocsAccumulator {
+    let cap_k: u64 = cfg.limit + cfg.offset
+    TopDocsAccumulator {
+        limit: cfg.limit,
+        offset: cfg.offset,
+        cap_k,
+        heap: std.BinaryHeap.with_capacity<TopDocHeapItem>(cap_k),
+    }
+}
+
+/// Feeds one candidate `(score, doc_address)` into the bounded top-K heap in O(log K).
+pub fn TopDocsAccumulator.collect(mut acc: TopDocsAccumulator, score: f64, doc_address: DocAddress) {
+    if acc.cap_k == 0u64 {
+        return
+    }
+    let item = TopDocHeapItem { score, doc_address }
+    if acc.heap.len() < acc.cap_k {
+        acc.heap.push(item)
+    } else if acc.heap.peek_view() is .Some(worst) {
+        if top_doc_is_better(score, doc_address, worst.score, worst.doc_address) {
+            let _ = acc.heap.replace_top(item)
+        }
+    }
+}
+
+/// Harvests the collected hits sorted descending by score (ascending `DocAddress` on ties)
+/// and sliced to `[offset .. offset + limit]`.
+pub fn TopDocsAccumulator.finish(move acc: TopDocsAccumulator) -> Vec<ScoredDoc> {
+    let items: Vec<ScoredDoc> = Vec.with_capacity(acc.heap.len())
+    while acc.heap.pop() is .Some(it) {
+        items.push(ScoredDoc { score: it.score, doc_address: it.doc_address })
+    }
+    // Sort deterministically: best first (highest score, then smallest DocAddress).
+    items.sort_by { (a: ScoredDoc, b: ScoredDoc) -> Ordering =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            std.Ord.cmp(a.doc_address, b.doc_address)
+        }
+    }
+    if acc.offset >= items.len() {
+        return []
+    }
+    let end: u64 = acc.offset + acc.limit
+    let stop: u64 = if end < items.len() { end } else { items.len() }
+    let out: Vec<ScoredDoc> = Vec.with_capacity(stop - acc.offset)
+    for i in acc.offset..stop {
+        out.push(items[i])
+    }
+    out
+}
+
+/// Collector that counts all live documents matching a query.
+@derive(Copy, Eq, Show)
+pub struct Count {}
+
+/// Creates a [[Count]] collector.
+pub fn Count.new() -> Count { Count {} }
+
+/// Single `(facet, count)` result returned by [[FacetCounts]].
+@derive(Eq, Show)
+pub struct FacetCount {
+    pub facet: Facet
+    pub count: u64
+}
+
+/// Hierarchical facet collector modeled after `tantivy::collector::FacetCollector`.
+///
+/// Register one or more parent facets via `add_facet` / `add_facet_text`; counts are
+/// aggregated for every direct child of each requested parent facet, counting each matching
+/// document at most once per child facet even if the document holds multiple descendants.
+pub struct FacetCollector {
+    pub field: Field
+    pub roots: Vec<Facet>
+}
+
+/// Creates a [[FacetCollector]] targeting facet `field`.
+pub fn FacetCollector.for_field(field: Field) -> FacetCollector {
+    FacetCollector { field, roots: [] }
+}
+
+/// Registers a parent [[Facet]] whose direct children should be counted.
+pub fn FacetCollector.add_facet(mut fc: FacetCollector, move facet: Facet) {
+    for existing in fc.roots {
+        if existing == facet {
+            return
+        }
+    }
+    fc.roots.push(move facet)
+}
+
+/// Parses `path` (e.g. `"/category"` or `"/"`) and registers it for facet counting.
+pub fn FacetCollector.add_facet_text(mut fc: FacetCollector, path: str) fails { Error } {
+    let f = Facet.from_text(path)?
+    fc.add_facet(move f)
+}
+
+/// Aggregated hierarchical facet counts produced by `Searcher.search_facets`.
+pub struct FacetCounts {
+    priv counts: std.SecureMap<str, u64>
+    priv facets: Vec<Facet>
+}
+
+/// Creates an empty [[FacetCounts]] accumulator.
+pub fn FacetCounts.new() -> FacetCounts {
+    FacetCounts {
+        counts: std.SecureMap.with_key<str, u64>(deterministic_sip_key()),
+        facets: [],
+    }
+}
+
+/// Records all facets belonging to a single matching document against `roots`, deduplicating
+/// direct children per document so multi-valued descendants never double-count a parent bucket.
+pub fn FacetCounts.collect_doc(mut fc: FacetCounts, roots: [Facet], doc_facets: [Facet]) {
+    if doc_facets.is_empty() || roots.is_empty() {
+        return
+    }
+    let seen_doc = std.SecureMap.with_key<str, bool>(deterministic_sip_key())
+    for root in roots {
+        for df in doc_facets {
+            if df.child_under(root) is .Some(child) {
+                let key = child.encoded_str().to_owned()
+                if !seen_doc.contains(key) {
+                    seen_doc.insert(key.clone(), true)
+                    match fc.counts.get_view(key) {
+                        .Some(prev) => {
+                            fc.counts.insert(move key, prev + 1u64)
+                        }
+                        .None => {
+                            fc.counts.insert(move key, 1u64)
+                            fc.facets.push(move child)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns all direct children of `root` with non-zero counts, sorted lexicographically by facet.
+pub fn FacetCounts.get(fc: FacetCounts, root: Facet) -> Vec<FacetCount> {
+    let target_depth: u64 = root.depth() + 1u64
+    let out: Vec<FacetCount> = []
+    for f in fc.facets {
+        if f.depth() == target_depth && root.is_prefix_of(f) {
+            let cnt: u64 = match fc.counts.get_view(f.encoded_str()) {
+                .Some(c) => c,
+                .None => 0u64,
+            }
+            if cnt > 0u64 {
+                out.push(FacetCount { facet: f.clone(), count: cnt })
+            }
+        }
+    }
+    out.sort_by { (a: FacetCount, b: FacetCount) -> Ordering =>
+        std.Ord.cmp(a.facet, b.facet)
+    }
+    out
+}
+
+/// Convenience wrapper over [[FacetCounts.get]] accepting a path string (e.g. `"/category"`).
+pub fn FacetCounts.get_text(fc: FacetCounts, root_path: str) -> Vec<FacetCount> fails { Error } {
+    let root = Facet.from_text(root_path)?
+    fc.get(root)
+}
+
+/// Returns the top `k` direct children of `root` ordered by count descending, tie-broken
+/// lexicographically by facet ascending (matching Tantivy's `FacetCounts::top_k`).
+pub fn FacetCounts.top_k(fc: FacetCounts, root: Facet, k: u64) -> Vec<FacetCount> {
+    let all = fc.get(root)
+    all.sort_by { (a: FacetCount, b: FacetCount) -> Ordering =>
+        if a.count > b.count {
+            .Less
+        } else if a.count < b.count {
+            .Greater
+        } else {
+            std.Ord.cmp(a.facet, b.facet)
+        }
+    }
+    if all.len() > k {
+        all.truncate(k)
+    }
+    all
+}
+
+/// Convenience wrapper over [[FacetCounts.top_k]] accepting a path string.
+pub fn FacetCounts.top_k_text(fc: FacetCounts, root_path: str, k: u64) -> Vec<FacetCount> fails { Error } {
+    let root = Facet.from_text(root_path)?
+    fc.top_k(root, k)
+}
