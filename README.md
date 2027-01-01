@@ -1,8 +1,18 @@
 # `tantivy` for Blood (`v0.0.26`)
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/tantivy@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/tantivy/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/tantivy/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/tantivy@v0.2.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/tantivy/](https://blood-libs.github.io/tantivy/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Core, Math & Systems
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 1.263 ms | 3.547 ms | **Blood 2.81× faster** |
+| WASM32 `Oz` gz | 130.2 KiB | N/A (bindgen) | Blood only |
+| Native ELF / RSS | 801.3 KiB / 4248 KiB | 4445.4 KiB / 16112 KiB | -82% ELF |
+| LLVM Tests | 30/30 passed (1.93s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Embedded full-text search engine core written in **100% pure Blood** (`caps: []`, `0 unsafe`, zero FFI, `wasm32-unknown-unknown` compatible), inspired by [`quickwit-oss/tantivy`](https://github.com/quickwit-oss/tantivy) (MIT).
 
@@ -24,7 +34,7 @@ Package {
     name: "my_app"
     caps: []
     deps: [
-        Dep { name: "tantivy", source: .Git { url: "https://github.com/blood-libs/tantivy.git", tag: "v0.1.0" }, caps: [] }
+        Dep { name: "tantivy", source: .Git { url: "https://github.com/Blood-Libs/tantivy.git", tag: "v0.2.0" }, caps: [] }
     ]
 }
 ```
@@ -125,7 +135,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `quickwit-oss/tantivy` 0.28.0-dev using identical fixtures, identical FNV-1a 64-bit output checksums (`14535089998324763215`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `quickwit-oss/tantivy` 0.28.0-dev using identical fixtures, identical FNV-1a 64-bit output checksums (`14535089998324763215`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Create an in-memory `RamDirectory` index, index 400 documents (title, body, facet, u64 price), commit, and run 30 BM25 queries (single terms, boolean `AND`/`OR`/`-`, exact phrases, ranges, facets).
 
